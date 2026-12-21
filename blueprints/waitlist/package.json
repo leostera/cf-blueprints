@@ -1,0 +1,35 @@
+{
+  "name": "waitlist-worker",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "dev": "cf dev",
+    "build": "cf workers types && cf build",
+    "deploy": "cf deploy",
+    "typecheck": "cf workers types && tsc --noEmit",
+    "test": "vitest run",
+    "specs:check": "PATH=\"$HOME/.pi/agent/bin:$PATH\" spock check specs",
+    "specs:test": "PATH=\"$HOME/.pi/agent/bin:$PATH\" spock test specs",
+    "semguard:check": "PATH=\"$HOME/.cargo/bin:$PATH\" semguard check",
+    "check": "bun run typecheck && bun run test && bun run specs:check && bun run specs:test && bun run semguard:check"
+  },
+  "dependencies": {
+    "jose": "^6.3.1",
+    "keystonedb": "^0.5.0"
+  },
+  "devDependencies": {
+    "@cloudflare/vite-plugin": "^2.2.1",
+    "@cloudflare/vitest-plugin": "^1.13.1",
+    "@cloudflare/workers-types": "^5.20261217.1",
+    "@types/node": "^25.6.0",
+    "cf": "^1.2.0",
+    "typescript": "^5.9.3",
+    "vite": "^8.4.5",
+    "vitest": "^5.1.2"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}

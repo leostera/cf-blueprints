@@ -1,0 +1,163 @@
+// Formal specification of Waitlist fail-closed Cloudflare Access operator gate:
+// 1. Pure RPC-only mode: when Access config is unconfigured (absent), every HTTP
+//    request is refused (404) and operator access is never granted.
+// 2. Malformed Access config: partial or invalid teamDomain/aud fails closed (503).
+// 3. Cryptographic JWT requirement: missing, invalid, expired, or wrong-aud JWTs
+//    are refused even when a spoofed email header is supplied by the caller.
+// 4. Cross-site write protection: cross-site mutations are refused (403) even with
+//    a valid Access JWT.
+// 5. Verified grant only: operator access is granted if and only if Access config is
+//    valid, the JWT is cryptographically verified (right signature/issuer/aud, not
+//    expired, email allowed), and the request is not a cross-site write.
+
+const FAIL_CLOSED_UNCONFIGURED: Bool;
+const REQUIRE_VERIFIED_JWT: Bool;
+const BLOCK_CROSS_SITE_WRITES: Bool;
+
+type AccessConfigState = | Unconfigured | Malformed | Valid
+type JwtState = | Missing | InvalidOrExpired | ValidAllowed | ValidDisallowed
+type RequestKind = | SafeRead | SameOriginWrite | CrossSiteWrite
+type HttpDecision = | Pending | Granted | Denied404 | Denied503 | Denied401 | Denied403
+
+struct State {
+    config: AccessConfigState,
+    jwt: JwtState,
+    spoofed_email_header: Bool,
+    req_kind: RequestKind,
+    decision: HttpDecision,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            config: Unconfigured,
+            jwt: Missing,
+            spoofed_email_header: false,
+            req_kind: SafeRead,
+            decision: Pending,
+        }
+    }
+
+    action set_config(self, next_config: AccessConfigState) -> State {
+        Self {
+            ..self,
+            config: next_config,
+            decision: Pending,
+        }
+    }
+
+    action set_request(
+        self,
+        next_jwt: JwtState,
+        spoofed_header: Bool,
+        next_kind: RequestKind,
+    ) -> State {
+        Self {
+            ..self,
+            jwt: next_jwt,
+            spoofed_email_header: spoofed_header,
+            req_kind: next_kind,
+            decision: Pending,
+        }
+    }
+
+    action evaluate_access(self) -> State {
+        let next_decision = match self.config {
+            Unconfigured => if FAIL_CLOSED_UNCONFIGURED { Denied404 } else { Granted },
+            Malformed => Denied503,
+            Valid => {
+                let auth_ok = match self.jwt {
+                    ValidAllowed => true,
+                    ValidDisallowed => false,
+                    Missing => !REQUIRE_VERIFIED_JWT && self.spoofed_email_header,
+                    InvalidOrExpired => !REQUIRE_VERIFIED_JWT && self.spoofed_email_header,
+                };
+                if !auth_ok {
+                    match self.jwt {
+                        ValidDisallowed => Denied403,
+                        _ => Denied401,
+                    }
+                } else if self.req_kind == CrossSiteWrite && BLOCK_CROSS_SITE_WRITES {
+                    Denied403
+                } else {
+                    Granted
+                }
+            }
+        };
+        Self {
+            ..self,
+            decision: next_decision,
+        }
+    }
+
+    action stutter(self) -> State {
+        self
+    }
+
+    action next(self) -> State {
+        any {
+            self.set_config(Unconfigured),
+            self.set_config(Malformed),
+            self.set_config(Valid),
+            self.set_request(Missing, false, SafeRead),
+            self.set_request(Missing, true, SafeRead),
+            self.set_request(InvalidOrExpired, true, SameOriginWrite),
+            self.set_request(ValidDisallowed, true, SafeRead),
+            self.set_request(ValidAllowed, false, SafeRead),
+            self.set_request(ValidAllowed, false, SameOriginWrite),
+            self.set_request(ValidAllowed, false, CrossSiteWrite),
+            self.evaluate_access(),
+            self.stutter(),
+        }
+    }
+
+    fn granted_implies_valid_access_and_jwt(self) -> Bool {
+        if self.decision == Granted {
+            self.config == Valid
+                && self.jwt == ValidAllowed
+                && self.req_kind != CrossSiteWrite
+        } else {
+            true
+        }
+    }
+}
+
+model fixed {
+    const FAIL_CLOSED_UNCONFIGURED = true;
+    const REQUIRE_VERIFIED_JWT = true;
+    const BLOCK_CROSS_SITE_WRITES = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::granted_implies_valid_access_and_jwt];
+    inductive = [State::granted_implies_valid_access_and_jwt];
+    deadlock = false;
+}
+
+model bug_open_without_access_config {
+    ..fixed;
+    const FAIL_CLOSED_UNCONFIGURED = false;
+    expect = invariant(State::granted_implies_valid_access_and_jwt);
+}
+
+model bug_trusts_spoofed_email_header {
+    ..fixed;
+    const REQUIRE_VERIFIED_JWT = false;
+    expect = invariant(State::granted_implies_valid_access_and_jwt);
+}
+
+model bug_allows_cross_site_write {
+    ..fixed;
+    const BLOCK_CROSS_SITE_WRITES = false;
+    expect = invariant(State::granted_implies_valid_access_and_jwt);
+}
+
+test drive_access {
+    model = fixed;
+    mode = drive;
+    runtime = bun;
+    entry = "specs/drive_access.ts";
+    strategy = random;
+    coverage = strict;
+    seeds = 30;
+    steps = 50;
+}

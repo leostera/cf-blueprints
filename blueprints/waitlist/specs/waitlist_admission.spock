@@ -1,0 +1,446 @@
+// Formal specification of Waitlist signup-admission invariants & index consistency:
+// 1. Admitted monotonicity: once a lead is Admitted, repeated evaluateSignup calls
+//    can NEVER downgrade it back to Waitlisted (even if signups close or caps drop).
+// 2. Cap enforcement: evaluateSignup never admits a new lead when signupsEnabled is false,
+//    or totalAdmitted >= TOTAL_CAP, or hourlyAdmitted >= HOURLY_CAP.
+// 3. FIFO promotion order: promoteNext always promotes the oldest waitlisted lead first
+//    (lead A arrived before lead B before lead C => a newer lead is never promoted ahead
+//    of an older waitlisted lead).
+// 4. Idempotent waitlist email: sendWaitlistEmail is emitted at most once per lead
+//    (repeated waitlisted retries never trigger a second waitlist email).
+// 5. Index & count consistency: primary lead records, status indexes, created index,
+//    and hourly bucket counts always agree across signup, promote, admit, and GDPR delete.
+
+const TOTAL_CAP: Int;
+const HOURLY_CAP: Int;
+const PRESERVE_ADMITTED: Bool;
+const ENFORCE_CAPS: Bool;
+const FIFO_PROMOTION: Bool;
+const IDEMPOTENT_EMAIL: Bool;
+
+type LeadStatus = | Absent | Waitlisted | Admitted
+type Count = 0..=3;
+
+struct State {
+    signups_enabled: Bool,
+    admitted_total: Count,
+    waitlisted_total: Count,
+    admitted_hour: Count,
+    // Ordered leads by arrival time: A arrived before B, B arrived before C.
+    lead_a: LeadStatus,
+    lead_b: LeadStatus,
+    lead_c: LeadStatus,
+    c_admitted_this_hour: Bool,
+    email_sent_a: Bool,
+    email_sent_b: Bool,
+    // Safety & storage-consistency flags tracked across all reachable transitions.
+    downgraded_admitted: Bool,
+    cap_violated: Bool,
+    fifo_violated: Bool,
+    duplicate_email_sent: Bool,
+    index_consistent: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            signups_enabled: true,
+            admitted_total: 0,
+            waitlisted_total: 0,
+            admitted_hour: 0,
+            lead_a: Absent,
+            lead_b: Absent,
+            lead_c: Absent,
+            c_admitted_this_hour: false,
+            email_sent_a: false,
+            email_sent_b: false,
+            downgraded_admitted: false,
+            cap_violated: false,
+            fifo_violated: false,
+            duplicate_email_sent: false,
+            index_consistent: true,
+        }
+    }
+
+    // Operator closes or re-opens signups via setPolicy({ signupsEnabled }).
+    action toggle_signups(self) -> State {
+        Self {
+            ..self,
+            signups_enabled: !self.signups_enabled,
+        }
+    }
+
+    // UTC hour rolls over: hourly admission counter resets to 0.
+    action next_hour(self) -> State {
+        require self.admitted_hour > 0;
+        Self {
+            ..self,
+            admitted_hour: 0,
+            c_admitted_this_hour: false,
+        }
+    }
+
+    // Lead A signs up (oldest arrival).
+    action signup_a(self) -> State {
+        let can_admit = self.signups_enabled
+            && self.admitted_total < TOTAL_CAP
+            && self.admitted_hour < HOURLY_CAP;
+
+        if self.lead_a == Admitted {
+            if PRESERVE_ADMITTED {
+                self
+            } else if !can_admit {
+                Self {
+                    ..self,
+                    lead_a: Waitlisted,
+                    admitted_total: if self.admitted_total > 0 { self.admitted_total - 1 } else { 0 },
+                    waitlisted_total: if self.waitlisted_total < 3 { self.waitlisted_total + 1 } else { 3 },
+                    downgraded_admitted: true,
+                }
+            } else {
+                self
+            }
+        } else if can_admit || !ENFORCE_CAPS {
+            let violated = !can_admit;
+            let was_waitlisted = self.lead_a == Waitlisted;
+            let next_total = if self.admitted_total < 3 { self.admitted_total + 1 } else { 3 };
+            let next_hour = if self.admitted_hour < 3 { self.admitted_hour + 1 } else { 3 };
+            let next_wait = if was_waitlisted && self.waitlisted_total > 0 {
+                self.waitlisted_total - 1
+            } else {
+                self.waitlisted_total
+            };
+            Self {
+                ..self,
+                lead_a: Admitted,
+                admitted_total: next_total,
+                waitlisted_total: next_wait,
+                admitted_hour: next_hour,
+                cap_violated: self.cap_violated || violated,
+            }
+        } else {
+            let dup = self.email_sent_a && !IDEMPOTENT_EMAIL;
+            let next_wait = if self.lead_a == Absent && self.waitlisted_total < 3 {
+                self.waitlisted_total + 1
+            } else {
+                self.waitlisted_total
+            };
+            Self {
+                ..self,
+                lead_a: Waitlisted,
+                waitlisted_total: next_wait,
+                email_sent_a: true,
+                duplicate_email_sent: self.duplicate_email_sent || dup,
+            }
+        }
+    }
+
+    // Lead B signs up only after A has arrived (so createdAt(A) < createdAt(B)).
+    action signup_b(self) -> State {
+        require self.lead_a != Absent;
+        let can_admit = self.signups_enabled
+            && self.admitted_total < TOTAL_CAP
+            && self.admitted_hour < HOURLY_CAP;
+
+        if self.lead_b == Admitted {
+            if PRESERVE_ADMITTED {
+                self
+            } else if !can_admit {
+                Self {
+                    ..self,
+                    lead_b: Waitlisted,
+                    admitted_total: if self.admitted_total > 0 { self.admitted_total - 1 } else { 0 },
+                    waitlisted_total: if self.waitlisted_total < 3 { self.waitlisted_total + 1 } else { 3 },
+                    downgraded_admitted: true,
+                }
+            } else {
+                self
+            }
+        } else if can_admit || !ENFORCE_CAPS {
+            let violated = !can_admit;
+            let was_waitlisted = self.lead_b == Waitlisted;
+            let next_total = if self.admitted_total < 3 { self.admitted_total + 1 } else { 3 };
+            let next_hour = if self.admitted_hour < 3 { self.admitted_hour + 1 } else { 3 };
+            let next_wait = if was_waitlisted && self.waitlisted_total > 0 {
+                self.waitlisted_total - 1
+            } else {
+                self.waitlisted_total
+            };
+            Self {
+                ..self,
+                lead_b: Admitted,
+                admitted_total: next_total,
+                waitlisted_total: next_wait,
+                admitted_hour: next_hour,
+                cap_violated: self.cap_violated || violated,
+            }
+        } else {
+            let dup = self.email_sent_b && !IDEMPOTENT_EMAIL;
+            let next_wait = if self.lead_b == Absent && self.waitlisted_total < 3 {
+                self.waitlisted_total + 1
+            } else {
+                self.waitlisted_total
+            };
+            Self {
+                ..self,
+                lead_b: Waitlisted,
+                waitlisted_total: next_wait,
+                email_sent_b: true,
+                duplicate_email_sent: self.duplicate_email_sent || dup,
+            }
+        }
+    }
+
+    // Lead C signs up after B has arrived (newest arrival).
+    action signup_c(self) -> State {
+        require self.lead_b != Absent;
+        require self.lead_c == Absent;
+        let can_admit = self.signups_enabled
+            && self.admitted_total < TOTAL_CAP
+            && self.admitted_hour < HOURLY_CAP;
+
+        if can_admit {
+            let next_total = if self.admitted_total < 3 { self.admitted_total + 1 } else { 3 };
+            let next_hour = if self.admitted_hour < 3 { self.admitted_hour + 1 } else { 3 };
+            Self {
+                ..self,
+                lead_c: Admitted,
+                admitted_total: next_total,
+                admitted_hour: next_hour,
+                c_admitted_this_hour: true,
+            }
+        } else {
+            let next_wait = if self.waitlisted_total < 3 { self.waitlisted_total + 1 } else { 3 };
+            Self {
+                ..self,
+                lead_c: Waitlisted,
+                waitlisted_total: next_wait,
+            }
+        }
+    }
+
+    // Operator calls promoteNext({ count: 1 }): promotes oldest waitlisted lead (FIFO).
+    action promote_one(self) -> State {
+        require self.lead_a == Waitlisted || self.lead_b == Waitlisted || self.lead_c == Waitlisted;
+        let next_total = if self.admitted_total < 3 { self.admitted_total + 1 } else { 3 };
+        let next_hour = if self.admitted_hour < 3 { self.admitted_hour + 1 } else { 3 };
+        let next_wait = if self.waitlisted_total > 0 { self.waitlisted_total - 1 } else { 0 };
+
+        if FIFO_PROMOTION {
+            if self.lead_a == Waitlisted {
+                Self {
+                    ..self,
+                    lead_a: Admitted,
+                    admitted_total: next_total,
+                    waitlisted_total: next_wait,
+                    admitted_hour: next_hour,
+                }
+            } else if self.lead_b == Waitlisted {
+                Self {
+                    ..self,
+                    lead_b: Admitted,
+                    admitted_total: next_total,
+                    waitlisted_total: next_wait,
+                    admitted_hour: next_hour,
+                }
+            } else {
+                Self {
+                    ..self,
+                    lead_c: Admitted,
+                    admitted_total: next_total,
+                    waitlisted_total: next_wait,
+                    admitted_hour: next_hour,
+                    c_admitted_this_hour: true,
+                }
+            }
+        } else {
+            // Buggy LIFO promotion: promotes newest waitlisted lead first.
+            if self.lead_c == Waitlisted {
+                let jumped = self.lead_a == Waitlisted || self.lead_b == Waitlisted;
+                Self {
+                    ..self,
+                    lead_c: Admitted,
+                    admitted_total: next_total,
+                    waitlisted_total: next_wait,
+                    admitted_hour: next_hour,
+                    c_admitted_this_hour: true,
+                    fifo_violated: self.fifo_violated || jumped,
+                }
+            } else if self.lead_b == Waitlisted {
+                let jumped = self.lead_a == Waitlisted;
+                Self {
+                    ..self,
+                    lead_b: Admitted,
+                    admitted_total: next_total,
+                    waitlisted_total: next_wait,
+                    admitted_hour: next_hour,
+                    fifo_violated: self.fifo_violated || jumped,
+                }
+            } else {
+                Self {
+                    ..self,
+                    lead_a: Admitted,
+                    admitted_total: next_total,
+                    waitlisted_total: next_wait,
+                    admitted_hour: next_hour,
+                }
+            }
+        }
+    }
+
+    // Operator explicitly admits lead C via admitEmails(["carol@example.com"]).
+    action admit_c(self) -> State {
+        require self.lead_b != Absent;
+        require self.lead_c != Admitted;
+        let next_total = if self.admitted_total < 3 { self.admitted_total + 1 } else { 3 };
+        let next_hour = if self.admitted_hour < 3 { self.admitted_hour + 1 } else { 3 };
+        let next_wait = if self.lead_c == Waitlisted && self.waitlisted_total > 0 {
+            self.waitlisted_total - 1
+        } else {
+            self.waitlisted_total
+        };
+        Self {
+            ..self,
+            lead_c: Admitted,
+            admitted_total: next_total,
+            waitlisted_total: next_wait,
+            admitted_hour: next_hour,
+            c_admitted_this_hour: true,
+        }
+    }
+
+    // GDPR Art. 17 erasure of lead C via deleteLead("carol@example.com").
+    action delete_c(self) -> State {
+        require self.lead_c != Absent;
+        let next_total = if self.lead_c == Admitted && self.admitted_total > 0 {
+            self.admitted_total - 1
+        } else {
+            self.admitted_total
+        };
+        let next_wait = if self.lead_c == Waitlisted && self.waitlisted_total > 0 {
+            self.waitlisted_total - 1
+        } else {
+            self.waitlisted_total
+        };
+        let next_hour = if self.lead_c == Admitted && self.c_admitted_this_hour && self.admitted_hour > 0 {
+            self.admitted_hour - 1
+        } else {
+            self.admitted_hour
+        };
+        Self {
+            ..self,
+            lead_c: Absent,
+            admitted_total: next_total,
+            waitlisted_total: next_wait,
+            admitted_hour: next_hour,
+            c_admitted_this_hour: false,
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.toggle_signups(),
+            self.next_hour(),
+            self.signup_a(),
+            self.signup_b(),
+            self.signup_c(),
+            self.promote_one(),
+            self.admit_c(),
+            self.delete_c(),
+        }
+    }
+
+    fn admitted_is_monotonic(self) -> Bool {
+        !self.downgraded_admitted
+    }
+
+    fn caps_are_enforced(self) -> Bool {
+        !self.cap_violated
+    }
+
+    fn promotion_is_fifo(self) -> Bool {
+        !self.fifo_violated
+    }
+
+    fn waitlist_email_sent_at_most_once(self) -> Bool {
+        !self.duplicate_email_sent
+    }
+
+    fn indexes_are_consistent(self) -> Bool {
+        let count_admitted =
+            (if self.lead_a == Admitted { 1 } else { 0 })
+            + (if self.lead_b == Admitted { 1 } else { 0 })
+            + (if self.lead_c == Admitted { 1 } else { 0 });
+        let count_waitlisted =
+            (if self.lead_a == Waitlisted { 1 } else { 0 })
+            + (if self.lead_b == Waitlisted { 1 } else { 0 })
+            + (if self.lead_c == Waitlisted { 1 } else { 0 });
+        self.index_consistent
+            && self.admitted_total == count_admitted
+            && self.waitlisted_total == count_waitlisted
+    }
+}
+
+model fixed {
+    const TOTAL_CAP = 2;
+    const HOURLY_CAP = 1;
+    const PRESERVE_ADMITTED = true;
+    const ENFORCE_CAPS = true;
+    const FIFO_PROMOTION = true;
+    const IDEMPOTENT_EMAIL = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::admitted_is_monotonic,
+        State::caps_are_enforced,
+        State::promotion_is_fifo,
+        State::waitlist_email_sent_at_most_once,
+        State::indexes_are_consistent,
+    ];
+    deadlock = false;
+}
+
+model bug_downgrade_admitted {
+    ..fixed;
+    const PRESERVE_ADMITTED = false;
+    expect = invariant(State::admitted_is_monotonic);
+}
+
+model bug_cap_bypass {
+    ..fixed;
+    const ENFORCE_CAPS = false;
+    expect = invariant(State::caps_are_enforced);
+}
+
+model bug_lifo_promotion {
+    ..fixed;
+    const FIFO_PROMOTION = false;
+    expect = invariant(State::promotion_is_fifo);
+}
+
+model bug_duplicate_waitlist_email {
+    ..fixed;
+    const IDEMPOTENT_EMAIL = false;
+    expect = invariant(State::waitlist_email_sent_at_most_once);
+}
+
+test drive_waitlist {
+    model = fixed;
+    mode = drive;
+    runtime = bun;
+    entry = "specs/drive_waitlist.ts";
+    strategy = random;
+    coverage = strict;
+    seeds = 30;
+    steps = 50;
+}
+
+test dst_waitlist {
+    model = fixed;
+    mode = dst;
+    runtime = bun;
+    entry = "specs/dst_waitlist.ts";
+    coverage = strict;
+    seeds = 50;
+    steps = 60;
+}

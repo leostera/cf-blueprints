@@ -1,0 +1,86 @@
+{
+  "schemaVersion": 1,
+  "slug": "waitlist",
+  "name": "Waitlist",
+  "summary": "Sharded KeystoneDB waitlist & signup-admission gate with FIFO promotion and Access-gated /mcp",
+  "description": "Self-hosted Cloudflare Worker waitlist and signup-admission control unit backed by embedded KeystoneDB Durable Objects. Exposes a typed Waitlist WorkerEntrypoint for idempotent signup evaluation, total/hourly admission caps, FIFO promotion, explicit email admission, GDPR erasure, runtime policy updates, and an optional fail-closed Cloudflare Access-gated operator API & Streamable HTTP /mcp surface.",
+  "category": "growth",
+  "primitives": [
+    "workers",
+    "durable-objects-sqlite",
+    "service-bindings",
+    "cloudflare-access"
+  ],
+  "workerName": "waitlist-worker",
+  "rpc": {
+    "bindingName": "WAITLIST",
+    "entrypoint": "Waitlist",
+    "serviceType": "Service<Waitlist>"
+  },
+  "env": [
+    {
+      "name": "WAITLIST_SIGNUPS_ENABLED",
+      "kind": "var",
+      "required": false,
+      "description": "Default boolean ('true' or 'false') enabling new signups when no runtime policy override is stored."
+    },
+    {
+      "name": "WAITLIST_TOTAL_CAP",
+      "kind": "var",
+      "required": false,
+      "description": "Default maximum total admitted leads (-1 for unlimited, 0 to pause admissions)."
+    },
+    {
+      "name": "WAITLIST_HOURLY_CAP",
+      "kind": "var",
+      "required": false,
+      "description": "Default maximum admitted leads per UTC hour bucket (-1 for unlimited, 0 to pause)."
+    },
+    {
+      "name": "ACCESS_TEAM_DOMAIN",
+      "kind": "var",
+      "required": false,
+      "description": "Cloudflare Zero Trust team domain (<team>.cloudflareaccess.com) to enable /admin/api/* and /mcp."
+    },
+    {
+      "name": "ACCESS_AUD",
+      "kind": "var",
+      "required": false,
+      "description": "64-character lowercase hex AUD tag of the Cloudflare Access application protecting the operator surface."
+    },
+    {
+      "name": "ACCESS_ALLOWED_EMAILS",
+      "kind": "var",
+      "required": false,
+      "description": "Optional comma-separated allowlist of verified operator emails permitted on /admin/api/* and /mcp."
+    }
+  ],
+  "console": {
+    "supported": true,
+    "accessRequired": true,
+    "description": "Optional fail-closed operator HTTP API (/admin/api/*) and Streamable HTTP /mcp endpoint on a custom domain protected by Cloudflare Access JWT verification. Returns 404 in pure RPC-only mode when Access is not configured."
+  },
+  "integration": {
+    "file": "INTEGRATE.md",
+    "filesToCustomize": [
+      "cloudflare.config.ts",
+      "package.json"
+    ],
+    "steps": [
+      "Rename `WORKER_NAME` in `cloudflare.config.ts` (and `name` in `package.json`) to match your app's naming convention before first deploy.",
+      "Bind the Waitlist entrypoint in your app Worker's `cloudflare.config.ts`: `WAITLIST: bindings.worker({ worker: \"<waitlist-worker-name>\", exportName: \"Waitlist\" })`.",
+      "Call `await env.WAITLIST.evaluateSignup({ email, source, metadata })` in your signup handler; send a waitlist confirmation email only when `result.waitlisted && result.sendWaitlistEmail === true`.",
+      "Optionally attach a custom domain protected by Cloudflare Access and set `ACCESS_TEAM_DOMAIN` + `ACCESS_AUD` (plus optional `ACCESS_ALLOWED_EMAILS`) in `cloudflare.config.ts` to enable `/admin/api/*` and `/mcp`.",
+      "Keep `workersDev: false` and `previewUrls: false` in `cloudflare.config.ts`, then run `bun run check` and `bun run deploy`."
+    ],
+    "verify": [
+      "bun install",
+      "bun run typecheck",
+      "bun run test",
+      "bun run specs:check",
+      "bun run specs:test",
+      "bun run semguard:check",
+      "bun run build"
+    ]
+  }
+}

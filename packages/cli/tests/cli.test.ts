@@ -327,4 +327,45 @@ describe("cf-blueprints CLI", () => {
     expect(plannedRes.code).toBe(1);
     expect(plannedRes.stderr).toContain("planned");
   });
+
+  test("discovers and copies the real first-party waitlist blueprint verbatim", async () => {
+    const outRoot = makeTempDir("cf-cli-real-waitlist-");
+    const target = join(outRoot, "acme-waitlist");
+
+    const listRes = await runCli(["list", "--json"]);
+    expect(listRes.code).toBe(0);
+    const listed: { blueprints: Array<{ slug: string; status: string; kind: string }> } =
+      JSON.parse(listRes.stdout);
+    expect(
+      listed.blueprints.some((b) => b.slug === "waitlist" && b.status === "available" && b.kind === "local"),
+    ).toBe(true);
+
+    const infoRes = await runCli(["info", "waitlist"]);
+    expect(infoRes.code).toBe(0);
+    expect(infoRes.stdout).toContain("Waitlist (waitlist)");
+    expect(infoRes.stdout).toContain('exportName: "Waitlist"');
+
+    const createRes = await runCli(
+      ["create", "--blocks", "waitlist", "--dir", target, "--name", "acme-waitlist"],
+      { cwd: outRoot },
+    );
+    expect(createRes.code).toBe(0);
+    expect(createRes.stdout).toContain('WAITLIST: bindings.worker({ worker: "acme-waitlist", exportName: "Waitlist" })');
+    expect(existsSync(join(target, "cloudflare.config.ts"))).toBe(true);
+    expect(existsSync(join(target, "vite.config.ts"))).toBe(true);
+    expect(existsSync(join(target, "semguard.toml"))).toBe(true);
+    expect(existsSync(join(target, ".semguard", "rules", "no-workers-dev-enabled.dl"))).toBe(true);
+    expect(existsSync(join(target, ".semguard", "rules", "no-spoofable-access-email-header.dl"))).toBe(true);
+    expect(existsSync(join(target, ".semguard", "rules", "no-process-env-in-worker-src.dl"))).toBe(true);
+    expect(existsSync(join(target, "specs", "waitlist_admission.spock"))).toBe(true);
+    expect(existsSync(join(target, "specs", "waitlist_access.spock"))).toBe(true);
+    expect(existsSync(join(target, "specs", "drive_waitlist.ts"))).toBe(true);
+    expect(existsSync(join(target, "specs", "dst_waitlist.ts"))).toBe(true);
+    expect(existsSync(join(target, "specs", "drive_access.ts"))).toBe(true);
+    expect(existsSync(join(target, "node_modules"))).toBe(false);
+    expect(existsSync(join(target, ".cloudflare"))).toBe(false);
+
+    const pkgJson = readFileSync(join(target, "package.json"), "utf8");
+    expect(pkgJson).not.toContain("workspace:");
+  });
 });
