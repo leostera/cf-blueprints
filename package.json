@@ -24,7 +24,8 @@
     "test": "bun run build && bun test",
     "semguard:check": "PATH=\"$HOME/.cargo/bin:$PATH\" semguard check",
     "specs:check": "bun scripts/specs-check.ts",
-    "check": "bun run typecheck && bun test && bun run specs:check && bun run semguard:check",
+    "blueprints:check": "bun scripts/blueprints-check.ts",
+    "check": "bun run typecheck && bun test && bun run blueprints:check && bun run specs:check && bun run semguard:check",
     "cli": "bun run packages/cli/src/bin.ts"
   }
 }

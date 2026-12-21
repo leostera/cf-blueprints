@@ -58,7 +58,8 @@ const SECURITY_INVARIANTS: readonly string[] = Object.freeze([
 function displayPath(targetDir: string, cwd: string): string {
   const rel = relative(cwd, targetDir);
   if (rel.length === 0) return ".";
-  return rel.startsWith(".") ? rel : `./${rel}`;
+  if (rel.startsWith("..")) return targetDir;
+  return `./${rel}`;
 }
 
 function buildVerifyCommands(copied: CopiedBlueprint): readonly string[] {
@@ -68,7 +69,7 @@ function buildVerifyCommands(copied: CopiedBlueprint): readonly string[] {
     "bun run deploy",
   ];
   const commands = [...base];
-  const hasSpockCmd = commands.some((cmd) => cmd.includes("spock"));
+  const hasSpockCmd = commands.some((cmd) => cmd.includes("spock") || cmd.includes("specs:check"));
   const hasSemguardCmd = commands.some((cmd) => cmd.includes("semguard"));
   if (copied.hasSpockSpecs && !hasSpockCmd) {
     commands.push("spock check specs");
@@ -94,7 +95,7 @@ function formatRpcBindingExample(
       );
   const fields: string[] = [`worker: ${JSON.stringify(workerName)}`];
   if (rpc.entrypoint !== undefined) {
-    fields.push(`entrypoint: ${JSON.stringify(rpc.entrypoint)}`);
+    fields.push(`exportName: ${JSON.stringify(rpc.entrypoint)}`);
   }
   if (props !== undefined) {
     fields.push(`props: ${JSON.stringify(props)}`);

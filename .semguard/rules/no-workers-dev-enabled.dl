@@ -9,8 +9,10 @@ Text != "false";
 ts:expr(Obj, _, "object", _, File, Line),
 endsWith(File, "cloudflare.config.ts"),
 ts:property(Obj, "entrypoint", _),
+!ts:property(Obj, "worker", _),
 !ts:property(Obj, "workersDev", _);
 ts:expr(Obj, _, "object", _, File, Line),
 endsWith(File, "cloudflare.config.ts"),
 ts:property(Obj, "entrypoint", _),
+!ts:property(Obj, "worker", _),
 !ts:property(Obj, "previewUrls", _)
