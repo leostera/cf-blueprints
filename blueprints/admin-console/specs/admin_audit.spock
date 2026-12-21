@@ -1,30 +1,42 @@
-// Formal specification of Admin Console append-only audit log & saved-query invariants:
-// 1. Append-only monotonicity: the audit log entry count NEVER decreases and existing
-//    audit entries are NEVER mutated or deleted.
-// 2. Mutation-audit coupling: every successful admin mutation (saving/updating a query,
-//    deleting an existing query, registering/unregistering a unit, or running an audited
-//    waitlist action) strictly appends exactly one new audit entry.
-// 3. Read-only saved query invariant: attempting to save a write/DDL SQL query is
-//    rejected and never persists an unsafe query.
-// 4. Saved-query count consistency: stored saved query count always equals active queries.
+// Formal specification of Admin Console append-only audit log, write-ahead fault recovery,
+// and saved-query / unit-registry structural invariants (src/console.ts, src/sql.ts):
+// 1. Write-ahead audit coupling: every persisted state mutation (saving/updating a query,
+//    deleting an existing query, registering/unregistering a unit, or proxied waitlist
+//    mutation) has a durable audit entry written BEFORE the state mutation lands, so
+//    `audit_count >= mutations_applied` ALWAYS holds — even across mid-operation write faults.
+// 2. Append-only monotonicity & immutability: `audit_count >= audit_high_water` and
+//    every persisted audit entry matches its original immutable snapshot
+//    (`verified_audit_entries == audit_count`). Duplicate IDs (same-ms or cross-ms) and
+//    deletions are rejected.
+// 3. Read-only saved-query safety: every persisted saved query (`query_a`, `query_b`)
+//    passes `validateReadOnlySql` (`(!query_a || query_a_safe) && (!query_b || query_b_safe)`).
+// 4. Exact index/count agreement: `saved_count` equals active saved queries and
+//    `unit_count` equals active registered units.
 
+const MAX_AUDIT: Int;
+const MAX_FAULTS: Int;
 const AUDIT_EVERY_MUTATION: Bool;
+const AUDIT_BEFORE_STATE: Bool;
 const AUDIT_APPEND_ONLY: Bool;
 const ENFORCE_READONLY_SQL: Bool;
 
-type AuditCount = 0..=64;
-type SavedCount = 0..=2;
-
 struct State {
+    // Persisted saved queries and whether each stored query passes validateReadOnlySql.
     query_a: Bool,
     query_b: Bool,
+    query_a_safe: Bool,
+    query_b_safe: Bool,
+    // Persisted unit registry entry.
     unit_waitlist: Bool,
-    saved_count: SavedCount,
-    audit_count: AuditCount,
-    // Safety flags checked across all reachable transitions.
-    mutation_unlogged: Bool,
-    audit_shrunk_or_mutated: Bool,
-    unsafe_sql_saved: Bool,
+    // Actual KeystoneDB prefix counts (unbounded Int).
+    saved_count: Int,
+    unit_count: Int,
+    audit_count: Int,
+    // Structural audit monotonicity, immutability, and mutation accounting (zero ghost flags).
+    audit_high_water: Int,
+    verified_audit_entries: Int,
+    mutations_applied: Int,
+    faults_injected: Int,
 }
 
 impl State {
@@ -32,163 +44,233 @@ impl State {
         State {
             query_a: false,
             query_b: false,
+            query_a_safe: true,
+            query_b_safe: true,
             unit_waitlist: false,
             saved_count: 0,
+            unit_count: 0,
             audit_count: 0,
-            mutation_unlogged: false,
-            audit_shrunk_or_mutated: false,
-            unsafe_sql_saved: false,
+            audit_high_water: 0,
+            verified_audit_entries: 0,
+            mutations_applied: 0,
+            faults_injected: 0,
         }
     }
 
     action save_query_a(self) -> State {
-        require self.audit_count < 64;
-        let next_saved = if !self.query_a && self.saved_count < 2 {
-            self.saved_count + 1
-        } else {
-            self.saved_count
-        };
+        require self.audit_count < MAX_AUDIT;
+        let next_saved = if !self.query_a { self.saved_count + 1 } else { self.saved_count };
         if AUDIT_EVERY_MUTATION {
+            let next_audit = self.audit_count + 1;
+            let next_hwm = if next_audit > self.audit_high_water { next_audit } else { self.audit_high_water };
             Self {
                 ..self,
                 query_a: true,
+                query_a_safe: true,
                 saved_count: next_saved,
-                audit_count: self.audit_count + 1,
+                audit_count: next_audit,
+                audit_high_water: next_hwm,
+                verified_audit_entries: self.verified_audit_entries + 1,
+                mutations_applied: self.mutations_applied + 1,
             }
         } else {
             Self {
                 ..self,
                 query_a: true,
+                query_a_safe: true,
                 saved_count: next_saved,
-                mutation_unlogged: true,
+                mutations_applied: self.mutations_applied + 1,
             }
         }
     }
 
     action save_query_b(self) -> State {
-        require self.audit_count < 64;
-        let next_saved = if !self.query_b && self.saved_count < 2 {
-            self.saved_count + 1
-        } else {
-            self.saved_count
-        };
+        require self.audit_count < MAX_AUDIT;
+        let next_saved = if !self.query_b { self.saved_count + 1 } else { self.saved_count };
         if AUDIT_EVERY_MUTATION {
+            let next_audit = self.audit_count + 1;
+            let next_hwm = if next_audit > self.audit_high_water { next_audit } else { self.audit_high_water };
             Self {
                 ..self,
                 query_b: true,
+                query_b_safe: true,
                 saved_count: next_saved,
-                audit_count: self.audit_count + 1,
+                audit_count: next_audit,
+                audit_high_water: next_hwm,
+                verified_audit_entries: self.verified_audit_entries + 1,
+                mutations_applied: self.mutations_applied + 1,
             }
         } else {
             Self {
                 ..self,
                 query_b: true,
+                query_b_safe: true,
                 saved_count: next_saved,
-                mutation_unlogged: true,
+                mutations_applied: self.mutations_applied + 1,
             }
         }
     }
 
     action delete_query_a(self) -> State {
-        require self.audit_count < 64;
+        require self.audit_count < MAX_AUDIT;
         if !self.query_a {
-            // Deleting an absent query is a no-op (no mutation occurred).
+            // Deleting an absent query is a no-op: no state change and no audit entry.
             self
         } else {
-            let next_saved = if self.saved_count > 0 { self.saved_count - 1 } else { 0 };
+            let next_saved = self.saved_count - 1;
             if AUDIT_EVERY_MUTATION {
+                let next_audit = self.audit_count + 1;
+                let next_hwm = if next_audit > self.audit_high_water { next_audit } else { self.audit_high_water };
                 Self {
                     ..self,
                     query_a: false,
+                    query_a_safe: true,
                     saved_count: next_saved,
-                    audit_count: self.audit_count + 1,
+                    audit_count: next_audit,
+                    audit_high_water: next_hwm,
+                    verified_audit_entries: self.verified_audit_entries + 1,
+                    mutations_applied: self.mutations_applied + 1,
                 }
             } else {
                 Self {
                     ..self,
                     query_a: false,
+                    query_a_safe: true,
                     saved_count: next_saved,
-                    mutation_unlogged: true,
+                    mutations_applied: self.mutations_applied + 1,
                 }
             }
         }
     }
 
     action attempt_save_write_sql(self) -> State {
-        require self.audit_count < 64;
+        require self.audit_count < MAX_AUDIT;
         if ENFORCE_READONLY_SQL {
             // Rejected by parseReadOnlySql before any persistence.
             self
         } else {
-            let next_saved = if !self.query_b && self.saved_count < 2 {
-                self.saved_count + 1
-            } else {
-                self.saved_count
-            };
+            let next_saved = if !self.query_b { self.saved_count + 1 } else { self.saved_count };
+            let next_audit = self.audit_count + 1;
+            let next_hwm = if next_audit > self.audit_high_water { next_audit } else { self.audit_high_water };
             Self {
                 ..self,
                 query_b: true,
+                query_b_safe: false,
                 saved_count: next_saved,
-                audit_count: self.audit_count + 1,
-                unsafe_sql_saved: true,
+                audit_count: next_audit,
+                audit_high_water: next_hwm,
+                verified_audit_entries: self.verified_audit_entries + 1,
+                mutations_applied: self.mutations_applied + 1,
             }
         }
     }
 
     action register_unit(self) -> State {
-        require self.audit_count < 64;
+        require self.audit_count < MAX_AUDIT;
+        let next_units = if !self.unit_waitlist { self.unit_count + 1 } else { self.unit_count };
         if AUDIT_EVERY_MUTATION {
+            let next_audit = self.audit_count + 1;
+            let next_hwm = if next_audit > self.audit_high_water { next_audit } else { self.audit_high_water };
             Self {
                 ..self,
                 unit_waitlist: true,
-                audit_count: self.audit_count + 1,
+                unit_count: next_units,
+                audit_count: next_audit,
+                audit_high_water: next_hwm,
+                verified_audit_entries: self.verified_audit_entries + 1,
+                mutations_applied: self.mutations_applied + 1,
             }
         } else {
             Self {
                 ..self,
                 unit_waitlist: true,
-                mutation_unlogged: true,
+                unit_count: next_units,
+                mutations_applied: self.mutations_applied + 1,
             }
         }
     }
 
     action unregister_unit(self) -> State {
-        require self.audit_count < 64;
+        require self.audit_count < MAX_AUDIT;
         if !self.unit_waitlist {
             self
-        } else if AUDIT_EVERY_MUTATION {
-            Self {
-                ..self,
-                unit_waitlist: false,
-                audit_count: self.audit_count + 1,
-            }
         } else {
-            Self {
-                ..self,
-                unit_waitlist: false,
-                mutation_unlogged: true,
+            let next_units = self.unit_count - 1;
+            if AUDIT_EVERY_MUTATION {
+                let next_audit = self.audit_count + 1;
+                let next_hwm = if next_audit > self.audit_high_water { next_audit } else { self.audit_high_water };
+                Self {
+                    ..self,
+                    unit_waitlist: false,
+                    unit_count: next_units,
+                    audit_count: next_audit,
+                    audit_high_water: next_hwm,
+                    verified_audit_entries: self.verified_audit_entries + 1,
+                    mutations_applied: self.mutations_applied + 1,
+                }
+            } else {
+                Self {
+                    ..self,
+                    unit_waitlist: false,
+                    unit_count: next_units,
+                    mutations_applied: self.mutations_applied + 1,
+                }
             }
         }
     }
 
     action record_waitlist_mutation(self) -> State {
-        require self.audit_count < 64;
+        require self.audit_count < MAX_AUDIT;
+        let next_audit = self.audit_count + 1;
+        let next_hwm = if next_audit > self.audit_high_water { next_audit } else { self.audit_high_water };
         Self {
             ..self,
-            audit_count: self.audit_count + 1,
+            audit_count: next_audit,
+            audit_high_water: next_hwm,
+            verified_audit_entries: self.verified_audit_entries + 1,
+            mutations_applied: self.mutations_applied + 1,
+        }
+    }
+
+    // Mid-operation transient write fault between the two storage writes of a mutation.
+    // - With write-ahead audit (AUDIT_BEFORE_STATE = true): the audit write commits first,
+    //   then the state write fails -> state is unchanged (retryable!) and audit is preserved.
+    // - With state-first / Promise.all bug (AUDIT_BEFORE_STATE = false): the state mutation
+    //   commits first while the audit write fails -> unlogged mutation!
+    action fault_partial_write(self) -> State {
+        require self.audit_count < MAX_AUDIT && self.faults_injected < MAX_FAULTS;
+        if AUDIT_BEFORE_STATE {
+            let next_audit = self.audit_count + 1;
+            let next_hwm = if next_audit > self.audit_high_water { next_audit } else { self.audit_high_water };
+            Self {
+                ..self,
+                audit_count: next_audit,
+                audit_high_water: next_hwm,
+                verified_audit_entries: self.verified_audit_entries + 1,
+                faults_injected: self.faults_injected + 1,
+            }
+        } else {
+            let next_saved = if !self.query_a { self.saved_count + 1 } else { self.saved_count };
+            Self {
+                ..self,
+                query_a: true,
+                query_a_safe: true,
+                saved_count: next_saved,
+                mutations_applied: self.mutations_applied + 1,
+                faults_injected: self.faults_injected + 1,
+            }
         }
     }
 
     action attempt_audit_tamper(self) -> State {
         require self.audit_count > 0;
         if AUDIT_APPEND_ONLY {
-            // Append-only audit log rejects overwrite/deletion attempts.
+            // Append-only CAS (`ifAbsent: true`) + audit_id uniqueness rejects overwrite/delete.
             self
         } else {
             Self {
                 ..self,
-                audit_count: self.audit_count - 1,
-                audit_shrunk_or_mutated: true,
+                verified_audit_entries: self.verified_audit_entries - 1,
             }
         }
     }
@@ -202,46 +284,105 @@ impl State {
             self.register_unit(),
             self.unregister_unit(),
             self.record_waitlist_mutation(),
+            self.fault_partial_write(),
             self.attempt_audit_tamper(),
         }
     }
 
-    fn every_mutation_is_audited(self) -> Bool {
-        !self.mutation_unlogged
+    // 1. Every applied state mutation is covered by a durable audit entry (conservation inequality).
+    fn every_mutation_has_durable_audit(self) -> Bool {
+        self.audit_count >= self.mutations_applied
     }
 
-    fn audit_is_append_only(self) -> Bool {
-        !self.audit_shrunk_or_mutated
+    // 2. Audit log never shrinks and every stored entry matches its original immutable snapshot.
+    fn audit_monotonic_and_immutable(self) -> Bool {
+        self.audit_count >= self.audit_high_water
+            && self.verified_audit_entries == self.audit_count
     }
 
-    fn saved_queries_are_readonly(self) -> Bool {
-        !self.unsafe_sql_saved
+    // 3. Every persisted saved query passes read-only SQL validation.
+    fn saved_queries_only_readonly_sql(self) -> Bool {
+        (!self.query_a || self.query_a_safe)
+            && (!self.query_b || self.query_b_safe)
     }
 
-    fn saved_count_matches_state(self) -> Bool {
+    // 4. Saved query prefix count equals exact number of active saved queries.
+    fn saved_count_matches_index(self) -> Bool {
         let expected =
             (if self.query_a { 1 } else { 0 }) + (if self.query_b { 1 } else { 0 });
         self.saved_count == expected
     }
+
+    // 5. Unit registry prefix count equals exact number of active registered units.
+    fn unit_count_matches_index(self) -> Bool {
+        let expected = if self.unit_waitlist { 1 } else { 0 };
+        self.unit_count == expected
+    }
+
+    // 6. Inductive strengthening: exact conservation & non-negativity across all counters.
+    fn counters_coherent(self) -> Bool {
+        self.audit_count >= 0
+            && self.audit_high_water == self.audit_count
+            && self.verified_audit_entries >= 0
+            && self.mutations_applied >= 0
+            && self.faults_injected >= 0
+            && self.audit_count == self.mutations_applied + self.faults_injected
+    }
+    fn bounds_valid() -> Bool {
+        MAX_AUDIT >= 0 && MAX_FAULTS >= 0
+    }
 }
 
 model fixed {
+    const MAX_AUDIT = 64;
+    const MAX_FAULTS = 6;
     const AUDIT_EVERY_MUTATION = true;
+    const AUDIT_BEFORE_STATE = true;
     const AUDIT_APPEND_ONLY = true;
     const ENFORCE_READONLY_SQL = true;
     init = State::init;
     next = State::next;
     invariants = [
-        State::every_mutation_is_audited,
-        State::audit_is_append_only,
-        State::saved_queries_are_readonly,
-        State::saved_count_matches_state,
+        State::every_mutation_has_durable_audit,
+        State::audit_monotonic_and_immutable,
+        State::saved_queries_only_readonly_sql,
+        State::saved_count_matches_index,
+        State::unit_count_matches_index,
     ];
     inductive = [
-        State::every_mutation_is_audited,
-        State::audit_is_append_only,
-        State::saved_queries_are_readonly,
-        State::saved_count_matches_state,
+        State::every_mutation_has_durable_audit,
+        State::audit_monotonic_and_immutable,
+        State::saved_queries_only_readonly_sql,
+        State::saved_count_matches_index,
+        State::unit_count_matches_index,
+        State::counters_coherent,
+    ];
+    deadlock = false;
+}
+
+// Unbounded inductive proof model: symbolic MAX_AUDIT and MAX_FAULTS (proved for ALL N >= 0).
+model proof_fixed {
+    const AUDIT_EVERY_MUTATION = true;
+    const AUDIT_BEFORE_STATE = true;
+    const AUDIT_APPEND_ONLY = true;
+    const ENFORCE_READONLY_SQL = true;
+    assumptions = [State::bounds_valid];
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::every_mutation_has_durable_audit,
+        State::audit_monotonic_and_immutable,
+        State::saved_queries_only_readonly_sql,
+        State::saved_count_matches_index,
+        State::unit_count_matches_index,
+    ];
+    inductive = [
+        State::every_mutation_has_durable_audit,
+        State::audit_monotonic_and_immutable,
+        State::saved_queries_only_readonly_sql,
+        State::saved_count_matches_index,
+        State::unit_count_matches_index,
+        State::counters_coherent,
     ];
     deadlock = false;
 }
@@ -249,19 +390,25 @@ model fixed {
 model bug_mutation_skips_audit {
     ..fixed;
     const AUDIT_EVERY_MUTATION = false;
-    expect = invariant(State::every_mutation_is_audited);
+    expect = invariant(State::every_mutation_has_durable_audit);
 }
 
-model bug_audit_allows_delete {
+model bug_state_before_audit_fault {
+    ..fixed;
+    const AUDIT_BEFORE_STATE = false;
+    expect = invariant(State::every_mutation_has_durable_audit);
+}
+
+model bug_audit_allows_tamper {
     ..fixed;
     const AUDIT_APPEND_ONLY = false;
-    expect = invariant(State::audit_is_append_only);
+    expect = invariant(State::audit_monotonic_and_immutable);
 }
 
 model bug_saves_write_sql {
     ..fixed;
     const ENFORCE_READONLY_SQL = false;
-    expect = invariant(State::saved_queries_are_readonly);
+    expect = invariant(State::saved_queries_only_readonly_sql);
 }
 
 test drive_audit {
@@ -281,6 +428,6 @@ test dst_audit {
     runtime = bun;
     entry = "specs/dst_audit.ts";
     coverage = strict;
-    seeds = 50;
+    seeds = 60;
     steps = 60;
 }

@@ -23,11 +23,15 @@ export function escapeHtml(raw: string): string {
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;")
     .replaceAll('"', "&quot;")
-    .replaceAll("'", "&#39;");
+    .replaceAll("'", "&#39;")
+    .replaceAll("`", "&#96;");
 }
 
 function formatUtc(ms: number): string {
-  return new Date(ms).toISOString().replace("T", " ").slice(0, 19) + " UTC";
+  if (!Number.isFinite(ms)) return "Invalid timestamp";
+  const d = new Date(ms);
+  if (Number.isNaN(d.getTime())) return "Invalid timestamp";
+  return d.toISOString().replace("T", " ").slice(0, 19) + " UTC";
 }
 
 export interface DashboardRenderData {
@@ -72,10 +76,10 @@ export function renderAdminDashboardHtml(data: DashboardRenderData): string {
       ? `<section id="waitlist" class="panel">
   <h2>Waitlist Control</h2>
   <div class="stats">
-    <div class="stat"><span>Admitted</span><strong id="wl-admitted">${waitlistStats.totalAdmitted}</strong></div>
-    <div class="stat"><span>Waitlisted</span><strong id="wl-waitlisted">${waitlistStats.totalWaitlisted}</strong></div>
-    <div class="stat"><span>This hour (${escapeHtml(waitlistStats.currentHourBucket)})</span><strong id="wl-hour">${waitlistStats.currentHourAdmitted}</strong></div>
-    <div class="stat"><span>Signups</span><strong id="wl-enabled">${waitlistStats.policy.signupsEnabled ? "Open" : "Paused"}</strong><small>Total cap: ${waitlistStats.policy.totalCap} · Hourly cap: ${waitlistStats.policy.hourlyCap}</small></div>
+    <div class="stat"><span>Admitted</span><strong id="wl-admitted">${escapeHtml(String(waitlistStats.totalAdmitted))}</strong></div>
+    <div class="stat"><span>Waitlisted</span><strong id="wl-waitlisted">${escapeHtml(String(waitlistStats.totalWaitlisted))}</strong></div>
+    <div class="stat"><span>This hour (${escapeHtml(waitlistStats.currentHourBucket)})</span><strong id="wl-hour">${escapeHtml(String(waitlistStats.currentHourAdmitted))}</strong></div>
+    <div class="stat"><span>Signups</span><strong id="wl-enabled">${waitlistStats.policy.signupsEnabled ? "Open" : "Paused"}</strong><small>Total cap: ${escapeHtml(String(waitlistStats.policy.totalCap))} · Hourly cap: ${escapeHtml(String(waitlistStats.policy.hourlyCap))}</small></div>
   </div>
   <div class="actions-grid">
     <form id="wl-promote-form" class="inline-form">
@@ -99,7 +103,7 @@ export function renderAdminDashboardHtml(data: DashboardRenderData): string {
           : waitlistLeads
               .map(
                 (l) =>
-                  `<tr><td>${escapeHtml(l.email)}</td><td><span class="badge">${escapeHtml(l.status)}</span></td><td>${escapeHtml(l.source)}</td><td>${l.attempts}</td><td><code>${escapeHtml(formatUtc(l.createdAt))}</code></td></tr>`,
+                  `<tr><td>${escapeHtml(l.email)}</td><td><span class="badge">${escapeHtml(l.status)}</span></td><td>${escapeHtml(l.source)}</td><td>${escapeHtml(String(l.attempts))}</td><td><code>${escapeHtml(formatUtc(l.createdAt))}</code></td></tr>`,
               )
               .join("")
       }</tbody>
@@ -165,13 +169,13 @@ export function renderAdminDashboardHtml(data: DashboardRenderData): string {
     <section id="overview" class="panel">
       <h1>Operations Overview</h1>
       <div class="stats">
-        <div class="stat"><span>Audit Events</span><strong id="stat-audit">${overview.auditCount}</strong><small>Append-only</small></div>
-        <div class="stat"><span>Saved Queries</span><strong id="stat-queries">${overview.savedQueryCount}</strong><small>Read-only SELECT</small></div>
-        <div class="stat"><span>Registered Units</span><strong id="stat-units">${overview.registeredUnitCount}</strong><small>KeystoneDB</small></div>
+        <div class="stat"><span>Audit Events</span><strong id="stat-audit">${escapeHtml(String(overview.auditCount))}</strong><small>Append-only</small></div>
+        <div class="stat"><span>Saved Queries</span><strong id="stat-queries">${escapeHtml(String(overview.savedQueryCount))}</strong><small>Read-only SELECT</small></div>
+        <div class="stat"><span>Registered Units</span><strong id="stat-units">${escapeHtml(String(overview.registeredUnitCount))}</strong><small>KeystoneDB</small></div>
         <div class="stat"><span>Waitlist RPC</span><strong>${overview.capabilities.waitlistBound ? "Bound" : "Not bound"}</strong><small>WAITLIST binding</small></div>
         <div class="stat"><span>Analytics SQL</span><strong>${overview.capabilities.analyticsBound ? "Bound" : "Not bound"}</strong><small>ANALYTICS_SQL</small></div>${
           overview.keystone !== undefined
-            ? `<div class="stat"><span>KeystoneDB Shards</span><strong>${overview.keystone.shardCount}</strong><small>${overview.keystone.totalRows} rows</small></div>`
+            ? `<div class="stat"><span>KeystoneDB Shards</span><strong>${escapeHtml(String(overview.keystone.shardCount))}</strong><small>${escapeHtml(String(overview.keystone.totalRows))} rows</small></div>`
             : ""
         }
       </div>
@@ -380,7 +384,11 @@ export const CONSOLE_JS = `
     const rows = [];
     for (const ev of data.events || []) {
       const tr = document.createElement("tr");
-      appendCell(tr, new Date(ev.createdAt).toISOString().replace("T", " ").slice(0, 19) + " UTC", true);
+      const ts = new Date(ev.createdAt);
+      const formattedTs = Number.isNaN(ts.getTime())
+        ? "Invalid timestamp"
+        : ts.toISOString().replace("T", " ").slice(0, 19) + " UTC";
+      appendCell(tr, formattedTs, true);
       appendCell(tr, ev.actorEmail, false);
       appendCell(tr, ev.action, true);
       appendCell(tr, ev.target, true);

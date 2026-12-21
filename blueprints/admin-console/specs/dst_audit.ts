@@ -1,9 +1,11 @@
 /**
  * Spock `mode = dst` deterministic simulation harness for `specs/admin_audit.spock`.
  *
- * Runs inside Spock's deterministic Bun runner with virtual clock advancement (`ctx.advance`),
- * seeded PRNG (`ctx.int`, `ctx.chance`), and transient KeystoneDB storage fault injection
- * verifying retry safety and strict append-only audit log monotonicity & immutability.
+ * Runs inside Spock's deterministic Bun runner with virtual clock advancement
+ * (including same-millisecond event ties and multi-hour rollovers), seeded PRNG,
+ * AND BOTH transient read faults AND mid-operation transient write faults
+ * (audit-id write fault, audit write fault, and state put/rm fault AFTER audit write),
+ * verifying write-ahead audit durability, retry safety, and strict append-only immutability.
  */
 
 import { createMemoryKeystone } from "keystonedb/client";
@@ -28,20 +30,33 @@ const FORBIDDEN_SQL_PAYLOADS = [
   "INSERT INTO events VALUES (1)",
   "UPDATE events SET blob1 = 'pwn'",
   "ALTER TABLE events DROP COLUMN blob1",
-  "ATTACH DATABASE ':memory:' AS x",
+  "ATTACH DATABASE ':memory:' AS aux",
   "PRAGMA user_version = 99",
+  "VACUUM",
+  "WITH x AS (DELETE FROM events) SELECT * FROM x",
+  "SELECT blob1 FROM events UNION SELECT secret FROM other_table LIMIT 10",
+  "SELECT * FROM events LIMIT 10, 50000",
+  "SELECT * FROM events LIMIT 0x1000",
+  "SELECT * FROM events LIMIT 1e6",
+  "SELECT * FROM events LIMIT 1000 OFFSET 999999999",
+  "SELECT * FROM events FORMAT JSON",
   "SELECT 1; DELETE FROM events",
+  "SELECT 1\u0000 FROM events",
 ] as const;
 
 interface SpecState {
   readonly query_a: boolean;
   readonly query_b: boolean;
+  readonly query_a_safe: boolean;
+  readonly query_b_safe: boolean;
   readonly unit_waitlist: boolean;
   readonly saved_count: number;
+  readonly unit_count: number;
   readonly audit_count: number;
-  readonly mutation_unlogged: boolean;
-  readonly audit_shrunk_or_mutated: boolean;
-  readonly unsafe_sql_saved: boolean;
+  readonly audit_high_water: number;
+  readonly verified_audit_entries: number;
+  readonly mutations_applied: number;
+  readonly faults_injected: number;
 }
 
 export interface DstContext {
@@ -58,53 +73,91 @@ export interface DstContext {
   observe(state: SpecState): void;
 }
 
-class TransientStorageError extends Error {
-  override readonly name = "TransientStorageError";
+class TransientReadOrPreAuditFault extends Error {
+  override readonly name = "TransientReadOrPreAuditFault";
 }
 
-function withTransientReadFaults(
+class MidOperationStateWriteFault extends Error {
+  override readonly name = "MidOperationStateWriteFault";
+}
+
+interface FaultController {
+  forceNextStateWriteFault: boolean;
+  allowRandomMidOpWriteFault: boolean;
+}
+
+function withReadAndWriteFaults(
   inner: KeystoneTableLike,
   ctx: DstContext,
+  controller: FaultController,
 ): KeystoneTableLike {
-  const maybeFail = (): void => {
-    if (ctx.chance(18)) {
-      throw new TransientStorageError("simulated transient DO RPC read error");
+  const maybeFailRead = (): void => {
+    if (ctx.chance(15)) {
+      throw new TransientReadOrPreAuditFault("simulated transient DO RPC read error");
     }
   };
   const statsFn = inner.stats;
   return {
     async get(key: TupleKey) {
-      maybeFail();
+      maybeFailRead();
       return inner.get(key);
     },
-    async put(key: TupleKey, value: JsonValue) {
-      return inner.put(key, value);
+    async put(key: TupleKey, value: JsonValue, options?: { readonly ifAbsent?: true }) {
+      const prefix = key[0];
+      if (prefix === "audit_id" || prefix === "audit") {
+        // Pre-state transient write fault (audit not committed yet -> clean retry).
+        if (!controller.forceNextStateWriteFault && ctx.chance(12)) {
+          throw new TransientReadOrPreAuditFault("simulated transient audit write fault");
+        }
+        return inner.put(key, value, options);
+      }
+      if (prefix === "saved_query" || prefix === "unit") {
+        // Mid-operation write fault AFTER write-ahead audit already committed!
+        if (controller.forceNextStateWriteFault) {
+          controller.forceNextStateWriteFault = false;
+          throw new MidOperationStateWriteFault("forced mid-operation state put fault");
+        }
+        if (controller.allowRandomMidOpWriteFault && ctx.chance(10)) {
+          throw new MidOperationStateWriteFault("random mid-operation state put fault");
+        }
+      }
+      return inner.put(key, value, options);
     },
     async rm(key: TupleKey) {
+      const prefix = key[0];
+      if (prefix === "saved_query" || prefix === "unit") {
+        if (controller.forceNextStateWriteFault) {
+          controller.forceNextStateWriteFault = false;
+          throw new MidOperationStateWriteFault("forced mid-operation state rm fault");
+        }
+        if (controller.allowRandomMidOpWriteFault && ctx.chance(10)) {
+          throw new MidOperationStateWriteFault("random mid-operation state rm fault");
+        }
+      }
       return inner.rm(key);
     },
     async count(prefix: TupleKey) {
-      maybeFail();
+      maybeFailRead();
       return inner.count(prefix);
     },
     async scan(
       prefix: TupleKey,
       options?: { readonly limit?: number; readonly direction?: "asc" | "desc" },
     ) {
-      maybeFail();
+      maybeFailRead();
       return inner.scan(prefix, options);
     },
     ...(statsFn !== undefined ? { stats: () => statsFn.call(inner) } : {}),
   };
 }
 
-async function retryTransient<T>(fn: () => Promise<T>): Promise<T> {
+async function retryPreAuditFaults<T>(fn: () => Promise<T>): Promise<T> {
   for (let attempt = 0; attempt < 25; attempt += 1) {
     try {
-      // semguard: -typescript/no-await-in-loop -- sequential retry loop for injected transient storage faults
+      // semguard: -typescript/no-await-in-loop -- sequential retry loop for transient read/pre-audit faults
       return await fn();
     } catch (error) {
-      if (!(error instanceof TransientStorageError)) throw error;
+      if (!(error instanceof TransientReadOrPreAuditFault)) throw error;
     }
   }
   return fn();
@@ -118,13 +171,11 @@ async function readSnapshot(
   engine: AdminConsoleServiceApi,
   nowMs: number,
   tracker: {
-    prevAuditCount: number;
+    auditHighWater: number;
     seenAudits: Map<string, string>;
-    mutationUnlogged: boolean;
-    auditShrunkOrMutated: boolean;
-    unsafeSqlSaved: boolean;
+    mutationsApplied: number;
+    faultsInjected: number;
   },
-  expectedAuditDelta: number,
 ): Promise<SpecState> {
   const [overview, queries, units, audits] = await Promise.all([
     engine.getOverview(nowMs),
@@ -133,45 +184,48 @@ async function readSnapshot(
     engine.listAuditEvents({ limit: 1000, order: "asc" }),
   ]);
 
-  if (audits.length < tracker.prevAuditCount || overview.auditCount !== audits.length) {
-    tracker.auditShrunkOrMutated = true;
-  }
-  if (audits.length !== tracker.prevAuditCount + expectedAuditDelta) {
-    tracker.mutationUnlogged = true;
+  if (audits.length > tracker.auditHighWater) {
+    tracker.auditHighWater = audits.length;
   }
 
-  const currentMap = new Map<string, string>();
+  let verifiedCount = 0;
+  const seenIds = new Set<string>();
   for (const ev of audits) {
-    currentMap.set(ev.id, serializeAudit(ev));
-  }
-  for (const [id, prevSerialized] of tracker.seenAudits) {
-    if (currentMap.get(id) !== prevSerialized) {
-      tracker.auditShrunkOrMutated = true;
+    const serialized = serializeAudit(ev);
+    if (seenIds.has(ev.id)) {
+      continue;
+    }
+    seenIds.add(ev.id);
+    const prev = tracker.seenAudits.get(ev.id);
+    if (prev === undefined) {
+      tracker.seenAudits.set(ev.id, serialized);
+      verifiedCount += 1;
+    } else if (prev === serialized) {
+      verifiedCount += 1;
     }
   }
-  for (const [id, serialized] of currentMap) {
-    tracker.seenAudits.set(id, serialized);
-  }
-  tracker.prevAuditCount = audits.length;
-
-  for (const q of queries) {
-    if (!validateReadOnlySql(q.sql).ok) {
-      tracker.unsafeSqlSaved = true;
-    }
+  if (overview.auditCount !== audits.length) {
+    verifiedCount = Math.max(0, verifiedCount - 1);
   }
 
-  const queryIds = new Set(queries.map((q) => q.id));
+  const queryById = new Map(queries.map((q) => [q.id, q]));
+  const queryA = queryById.get(QUERY_A_ID);
+  const queryB = queryById.get(QUERY_B_ID);
   const unitSlugs = new Set(units.map((u) => u.slug));
 
   return {
-    query_a: queryIds.has(QUERY_A_ID),
-    query_b: queryIds.has(QUERY_B_ID),
+    query_a: queryA !== undefined,
+    query_b: queryB !== undefined,
+    query_a_safe: queryA === undefined ? true : validateReadOnlySql(queryA.sql).ok,
+    query_b_safe: queryB === undefined ? true : validateReadOnlySql(queryB.sql).ok,
     unit_waitlist: unitSlugs.has(UNIT_SLUG),
-    saved_count: queries.length,
+    saved_count: overview.savedQueryCount,
+    unit_count: overview.registeredUnitCount,
     audit_count: audits.length,
-    mutation_unlogged: tracker.mutationUnlogged,
-    audit_shrunk_or_mutated: tracker.auditShrunkOrMutated,
-    unsafe_sql_saved: tracker.unsafeSqlSaved,
+    audit_high_water: tracker.auditHighWater,
+    verified_audit_entries: verifiedCount,
+    mutations_applied: tracker.mutationsApplied,
+    faults_injected: tracker.faultsInjected,
   };
 }
 
@@ -183,20 +237,25 @@ export async function run(ctx: DstContext): Promise<void> {
     return `${prefix}_${ctx.seed}_${seq}`;
   };
 
-  const cleanEngine = createAdminConsoleEngine(rawTable, { generateId: nextId });
-  const faultEngine = createAdminConsoleEngine(withTransientReadFaults(rawTable, ctx), {
-    generateId: nextId,
-  });
-
-  const tracker = {
-    prevAuditCount: 0,
-    seenAudits: new Map<string, string>(),
-    mutationUnlogged: false,
-    auditShrunkOrMutated: false,
-    unsafeSqlSaved: false,
+  const faultCtrl: FaultController = {
+    forceNextStateWriteFault: false,
+    allowRandomMidOpWriteFault: false,
   };
 
-  let state = await readSnapshot(cleanEngine, ctx.now(), tracker, 0);
+  const cleanEngine = createAdminConsoleEngine(rawTable, { generateId: nextId });
+  const faultEngine = createAdminConsoleEngine(
+    withReadAndWriteFaults(rawTable, ctx, faultCtrl),
+    { generateId: nextId },
+  );
+
+  const tracker = {
+    auditHighWater: 0,
+    seenAudits: new Map<string, string>(),
+    mutationsApplied: 0,
+    faultsInjected: 0,
+  };
+
+  let state = await readSnapshot(cleanEngine, ctx.now(), tracker);
   ctx.init(state);
 
   for (let stepIdx = 0; stepIdx < ctx.steps; stepIdx += 1) {
@@ -211,6 +270,9 @@ export async function run(ctx: DstContext): Promise<void> {
         "unregister_unit",
         "record_waitlist_mutation",
       );
+      if (state.faults_injected < 6) {
+        enabled.push("fault_partial_write");
+      }
     }
     if (state.audit_count > 0) {
       enabled.push("attempt_audit_tamper");
@@ -219,50 +281,77 @@ export async function run(ctx: DstContext): Promise<void> {
     const chosen = enabled[ctx.int(enabled.length)];
     if (chosen === undefined) break;
 
-    ctx.advance(10 + ctx.int(200));
+    // Exercise same-millisecond clock ties (25% chance), small steps, and hour/day rollovers!
+    if (ctx.chance(25)) {
+      // Keep exact same millisecond to stress same-ms audit tuple uniqueness.
+    } else if (ctx.chance(15)) {
+      ctx.advance(3_600_000 + ctx.int(86_400_000));
+    } else {
+      ctx.advance(1 + ctx.int(200));
+    }
     const nowMs = ctx.now();
-    let expectedDelta = 0;
+
+    let recordedAction = chosen;
+    faultCtrl.allowRandomMidOpWriteFault = state.faults_injected < 6;
 
     if (chosen === "save_query_a") {
-      // semguard: -typescript/no-await-in-loop -- deterministic DST step loop
-      await retryTransient(() =>
-        faultEngine.saveQuery({
-          id: QUERY_A_ID,
-          name: "Events 24h",
-          sql: "SELECT blob1, SUM(double1) AS total FROM events GROUP BY blob1 LIMIT 25",
-          actorEmail: ACTOR_EMAIL,
-          nowMs,
-        }),
-      );
-      expectedDelta = 1;
-    } else if (chosen === "save_query_b") {
-      // semguard: -typescript/no-await-in-loop -- deterministic DST step loop
-      await retryTransient(() =>
-        faultEngine.saveQuery({
-          id: QUERY_B_ID,
-          name: "Top Errors",
-          sql: "SELECT timestamp, blob3 FROM events WHERE blob5 = 'error' LIMIT 50",
-          actorEmail: ACTOR_EMAIL,
-          nowMs,
-        }),
-      );
-      expectedDelta = 1;
-    } else if (chosen === "delete_query_a") {
-      // semguard: -typescript/no-await-in-loop -- deterministic DST step loop
-      const res = await retryTransient(() =>
-        faultEngine.deleteSavedQuery({
-          id: QUERY_A_ID,
-          actorEmail: ACTOR_EMAIL,
-          nowMs,
-        }),
-      );
-      expectedDelta = res.deleted ? 1 : 0;
-    } else if (chosen === "attempt_save_write_sql") {
-      const badSql = FORBIDDEN_SQL_PAYLOADS[ctx.int(FORBIDDEN_SQL_PAYLOADS.length)] ?? "DROP TABLE events";
-      let rejected = false;
       try {
         // semguard: -typescript/no-await-in-loop -- deterministic DST step loop
-        await retryTransient(() =>
+        await retryPreAuditFaults(() =>
+          faultEngine.saveQuery({
+            id: QUERY_A_ID,
+            name: "Events 24h",
+            sql: "SELECT blob1, SUM(double1) AS total FROM events WHERE blob2 = 'a--b;c' GROUP BY blob1 LIMIT 25",
+            actorEmail: ACTOR_EMAIL,
+            nowMs,
+          }),
+        );
+        tracker.mutationsApplied += 1;
+      } catch (err) {
+        if (!(err instanceof MidOperationStateWriteFault)) throw err;
+        tracker.faultsInjected += 1;
+        recordedAction = "fault_partial_write";
+      }
+    } else if (chosen === "save_query_b") {
+      try {
+        // semguard: -typescript/no-await-in-loop -- deterministic DST step loop
+        await retryPreAuditFaults(() =>
+          faultEngine.saveQuery({
+            id: QUERY_B_ID,
+            name: "Top Errors",
+            sql: "SELECT timestamp, blob3 FROM events WHERE blob5 = 'error' LIMIT 50 OFFSET 5",
+            actorEmail: ACTOR_EMAIL,
+            nowMs,
+          }),
+        );
+        tracker.mutationsApplied += 1;
+      } catch (err) {
+        if (!(err instanceof MidOperationStateWriteFault)) throw err;
+        tracker.faultsInjected += 1;
+        recordedAction = "fault_partial_write";
+      }
+    } else if (chosen === "delete_query_a") {
+      try {
+        // semguard: -typescript/no-await-in-loop -- deterministic DST step loop
+        const res = await retryPreAuditFaults(() =>
+          faultEngine.deleteSavedQuery({
+            id: QUERY_A_ID,
+            actorEmail: ACTOR_EMAIL,
+            nowMs,
+          }),
+        );
+        if (res.deleted) tracker.mutationsApplied += 1;
+      } catch (err) {
+        if (!(err instanceof MidOperationStateWriteFault)) throw err;
+        tracker.faultsInjected += 1;
+        recordedAction = "fault_partial_write";
+      }
+    } else if (chosen === "attempt_save_write_sql") {
+      const badSql =
+        FORBIDDEN_SQL_PAYLOADS[ctx.int(FORBIDDEN_SQL_PAYLOADS.length)] ?? "DROP TABLE events";
+      try {
+        // semguard: -typescript/no-await-in-loop -- deterministic DST step loop
+        await retryPreAuditFaults(() =>
           faultEngine.saveQuery({
             id: QUERY_B_ID,
             name: "Bad SQL",
@@ -271,41 +360,49 @@ export async function run(ctx: DstContext): Promise<void> {
             nowMs,
           }),
         );
+        tracker.mutationsApplied += 1;
       } catch (err) {
-        if (err instanceof RangeError) rejected = true;
-        else throw err;
+        if (!(err instanceof RangeError)) throw err;
       }
-      if (!rejected) {
-        tracker.unsafeSqlSaved = true;
-      }
-      expectedDelta = 0;
     } else if (chosen === "register_unit") {
-      // semguard: -typescript/no-await-in-loop -- deterministic DST step loop
-      await retryTransient(() =>
-        faultEngine.registerUnit({
-          slug: UNIT_SLUG,
-          name: "Waitlist",
-          category: "growth",
-          bindingName: "WAITLIST",
-          summary: "Signup gate",
-          actorEmail: ACTOR_EMAIL,
-          nowMs,
-        }),
-      );
-      expectedDelta = 1;
+      try {
+        // semguard: -typescript/no-await-in-loop -- deterministic DST step loop
+        await retryPreAuditFaults(() =>
+          faultEngine.registerUnit({
+            slug: UNIT_SLUG,
+            name: "Waitlist",
+            category: "growth",
+            bindingName: "WAITLIST",
+            summary: "Signup gate",
+            actorEmail: ACTOR_EMAIL,
+            nowMs,
+          }),
+        );
+        tracker.mutationsApplied += 1;
+      } catch (err) {
+        if (!(err instanceof MidOperationStateWriteFault)) throw err;
+        tracker.faultsInjected += 1;
+        recordedAction = "fault_partial_write";
+      }
     } else if (chosen === "unregister_unit") {
-      // semguard: -typescript/no-await-in-loop -- deterministic DST step loop
-      const res = await retryTransient(() =>
-        faultEngine.unregisterUnit({
-          slug: UNIT_SLUG,
-          actorEmail: ACTOR_EMAIL,
-          nowMs,
-        }),
-      );
-      expectedDelta = res.deleted ? 1 : 0;
+      try {
+        // semguard: -typescript/no-await-in-loop -- deterministic DST step loop
+        const res = await retryPreAuditFaults(() =>
+          faultEngine.unregisterUnit({
+            slug: UNIT_SLUG,
+            actorEmail: ACTOR_EMAIL,
+            nowMs,
+          }),
+        );
+        if (res.deleted) tracker.mutationsApplied += 1;
+      } catch (err) {
+        if (!(err instanceof MidOperationStateWriteFault)) throw err;
+        tracker.faultsInjected += 1;
+        recordedAction = "fault_partial_write";
+      }
     } else if (chosen === "record_waitlist_mutation") {
       // semguard: -typescript/no-await-in-loop -- deterministic DST step loop
-      await retryTransient(() =>
+      await retryPreAuditFaults(() =>
         faultEngine.recordAuditEvent({
           actorEmail: ACTOR_EMAIL,
           action: "waitlist.admit",
@@ -315,38 +412,69 @@ export async function run(ctx: DstContext): Promise<void> {
           nowMs,
         }),
       );
-      expectedDelta = 1;
+      tracker.mutationsApplied += 1;
+    } else if (chosen === "fault_partial_write") {
+      faultCtrl.forceNextStateWriteFault = true;
+      try {
+        if (state.query_a && ctx.chance(50)) {
+          // Mid-operation fault during delete: audit commits, rm fails, query stays retryable!
+          // semguard: -typescript/no-await-in-loop -- deterministic DST step loop
+          await retryPreAuditFaults(() =>
+            faultEngine.deleteSavedQuery({
+              id: QUERY_A_ID,
+              actorEmail: ACTOR_EMAIL,
+              nowMs,
+            }),
+          );
+          tracker.mutationsApplied += 1;
+        } else {
+          // Mid-operation fault during save: audit commits, put fails, query state unchanged!
+          // semguard: -typescript/no-await-in-loop -- deterministic DST step loop
+          await retryPreAuditFaults(() =>
+            faultEngine.saveQuery({
+              id: QUERY_A_ID,
+              name: "Faulted Save",
+              sql: "SELECT blob1 FROM events LIMIT 10",
+              actorEmail: ACTOR_EMAIL,
+              nowMs,
+            }),
+          );
+          tracker.mutationsApplied += 1;
+        }
+      } catch (err) {
+        if (!(err instanceof MidOperationStateWriteFault)) throw err;
+        tracker.faultsInjected += 1;
+      } finally {
+        faultCtrl.forceNextStateWriteFault = false;
+      }
     } else if (chosen === "attempt_audit_tamper") {
       // semguard: -typescript/no-await-in-loop -- deterministic DST step loop
       const existing = await cleanEngine.listAuditEvents({ limit: 1, order: "asc" });
       const first = existing[0];
       if (first !== undefined) {
-        let refused = false;
+        // Test BOTH same-ms overwrite AND cross-ms duplicate ID reuse!
+        const tamperTs = ctx.chance(50) ? first.createdAt : first.createdAt + 1234;
         try {
           // semguard: -typescript/no-await-in-loop -- deterministic DST step loop
-          await retryTransient(() =>
+          await retryPreAuditFaults(() =>
             faultEngine.recordAuditEvent({
               id: first.id,
               actorEmail: "intruder@example.com",
               action: "tamper",
               target: "audit",
               result: "ok",
-              nowMs: first.createdAt,
+              nowMs: tamperTs,
             }),
           );
         } catch (err) {
-          if (err instanceof RangeError) refused = true;
-          else throw err;
-        }
-        if (!refused) {
-          tracker.auditShrunkOrMutated = true;
+          if (!(err instanceof RangeError)) throw err;
         }
       }
-      expectedDelta = 0;
     }
 
+    faultCtrl.allowRandomMidOpWriteFault = false;
     // semguard: -typescript/no-await-in-loop -- deterministic DST step loop observes state after each step
-    state = await readSnapshot(cleanEngine, nowMs, tracker, expectedDelta);
-    ctx.step(chosen, state);
+    state = await readSnapshot(cleanEngine, nowMs, tracker);
+    ctx.step(recordedAction, state);
   }
 }

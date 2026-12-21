@@ -78,7 +78,7 @@ export {
   type JwtVerifier,
   type VerifiedJwt,
 } from "./access.js";
-export { ADMIN_TABLE, createAdminConsoleEngine } from "./console.js";
+export { ADMIN_TABLE, createAdminConsoleEngine, recordAuditEventReliable } from "./console.js";
 export { handleAdminHttpRequest } from "./http.js";
 export {
   handleAdminMcpRequest,

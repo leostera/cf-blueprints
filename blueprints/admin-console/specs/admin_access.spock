@@ -1,35 +1,48 @@
-// Formal specification of Admin Console fail-closed Access & read-only SQL guards:
+// Formal specification of Admin Console fail-closed Access & read-only SQL guards
+// (src/access.ts, src/sql.ts):
 // 1. Fail-closed unconfigured HTTP: when ACCESS_TEAM_DOMAIN and ACCESS_AUD are absent,
 //    every HTTP request is refused with 404 (never boots open).
 // 2. Malformed Access config or JWKS outage fails closed with 503.
-// 3. Cryptographic RS256 JWT + ADMIN_ALLOWED_EMAILS allowlist enforcement: missing,
-//    expired, tampered, or non-allowlisted JWTs are refused even when a spoofed
-//    email header is sent by the caller.
-// 4. Cross-site write / CSRF protection: non-GET/HEAD cross-site requests are refused
-//    with 403 even with a valid Access JWT.
-// 5. Read-only SQL guard: only single SELECT statements without comments, semicolons,
-//    or write/DDL/PRAGMA/ATTACH keywords are accepted.
+// 3. Cryptographic RS256 JWT enforcement: missing, invalid, alg:none, missing-exp,
+//    future-nbf, wrong-aud/iss, or expired JWTs are refused with 401 even when a
+//    spoofed Cf-Access-Authenticated-User-Email header is sent.
+// 4. ADMIN_ALLOWED_EMAILS allowlist enforcement: non-allowlisted verified emails AND
+//    explicitly empty/whitespace allowlists fail closed with 403.
+// 5. Cross-site write / CSRF protection: non-GET/HEAD requests with foreign Origin,
+//    foreign Referer, or cross-site/same-site Sec-Fetch-Site are refused with 403.
+// 6. Read-only SQL guard: only single SELECT statements without comments, stacked
+//    semicolons, CTEs, UNIONs, FORMAT, or write/DDL/PRAGMA/ATTACH/VACUUM keywords,
+//    and with strictly bounded base-10 integer LIMIT (1..=MAX_SQL_LIMIT) and OFFSET
+//    (0..=MAX_SQL_OFFSET), are accepted.
 
+const MAX_SQL_LIMIT: Int;
+const MAX_SQL_OFFSET: Int;
 const FAIL_CLOSED_UNCONFIGURED: Bool;
 const REQUIRE_VERIFIED_JWT: Bool;
 const ENFORCE_ALLOWLIST: Bool;
+const ENFORCE_EMPTY_ALLOWLIST_CLOSED: Bool;
 const BLOCK_CROSS_SITE_WRITES: Bool;
 const BLOCK_SQL_MUTATIONS: Bool;
+const BLOCK_UNBOUNDED_SQL_LIMITS: Bool;
 
 type AccessConfigState = | Unconfigured | Malformed | Valid
-type JwtState = | Missing | InvalidOrExpired | KeysOutage | ValidAllowed | ValidDisallowed
+type AllowlistState = | AllowlistUnset | AllowlistMatches | AllowlistRejects | AllowlistEmptyClosed
+type JwtState = | Missing | InvalidOrExpired | KeysOutage | ValidJwt
 type RequestKind = | SafeRead | SameOriginWrite | CrossSiteWrite
 type HttpDecision = | Pending | Granted | Denied404 | Denied503 | Denied401 | Denied403
-type SqlKind = | SqlSafeSelect | SqlWriteOrDdl | SqlCommentOrMulti
+type SqlKind = | SqlSafeSelect | SqlWriteOrDdl | SqlCommentOrMulti | SqlNonDecimalLimit
 type SqlDecision = | SqlPending | SqlAccepted | SqlRejected
 
 struct State {
     config: AccessConfigState,
+    allowlist: AllowlistState,
     jwt: JwtState,
     spoofed_email_header: Bool,
     req_kind: RequestKind,
     decision: HttpDecision,
     sql_kind: SqlKind,
+    sql_limit: Int,
+    sql_offset: Int,
     sql_decision: SqlDecision,
 }
 
@@ -37,19 +50,23 @@ impl State {
     action init() -> State {
         State {
             config: Unconfigured,
+            allowlist: AllowlistMatches,
             jwt: Missing,
             spoofed_email_header: false,
             req_kind: SafeRead,
             decision: Pending,
             sql_kind: SqlSafeSelect,
+            sql_limit: 1,
+            sql_offset: 0,
             sql_decision: SqlPending,
         }
     }
 
-    action set_config(self, next_config: AccessConfigState) -> State {
+    action set_config(self, next_config: AccessConfigState, next_allowlist: AllowlistState) -> State {
         Self {
             ..self,
             config: next_config,
+            allowlist: next_allowlist,
             decision: Pending,
         }
     }
@@ -76,22 +93,6 @@ impl State {
             Valid => {
                 match self.jwt {
                     KeysOutage => Denied503,
-                    ValidAllowed => {
-                        if self.req_kind == CrossSiteWrite && BLOCK_CROSS_SITE_WRITES {
-                            Denied403
-                        } else {
-                            Granted
-                        }
-                    },
-                    ValidDisallowed => {
-                        if ENFORCE_ALLOWLIST {
-                            Denied403
-                        } else if self.req_kind == CrossSiteWrite && BLOCK_CROSS_SITE_WRITES {
-                            Denied403
-                        } else {
-                            Granted
-                        }
-                    },
                     Missing => {
                         if !REQUIRE_VERIFIED_JWT && self.spoofed_email_header {
                             Granted
@@ -106,6 +107,21 @@ impl State {
                             Denied401
                         }
                     },
+                    ValidJwt => {
+                        let allowlist_ok = match self.allowlist {
+                            AllowlistUnset => true,
+                            AllowlistMatches => true,
+                            AllowlistRejects => !ENFORCE_ALLOWLIST,
+                            AllowlistEmptyClosed => !ENFORCE_EMPTY_ALLOWLIST_CLOSED,
+                        };
+                        if !allowlist_ok {
+                            Denied403
+                        } else if self.req_kind == CrossSiteWrite && BLOCK_CROSS_SITE_WRITES {
+                            Denied403
+                        } else {
+                            Granted
+                        }
+                    },
                 }
             }
         };
@@ -115,19 +131,33 @@ impl State {
         }
     }
 
-    action set_sql(self, next_sql: SqlKind) -> State {
+    action set_sql(self, next_sql: SqlKind, next_limit: Int, next_offset: Int) -> State {
         Self {
             ..self,
             sql_kind: next_sql,
+            sql_limit: next_limit,
+            sql_offset: next_offset,
             sql_decision: SqlPending,
         }
     }
 
     action evaluate_sql(self) -> State {
+        let bounds_ok =
+            self.sql_limit >= 1
+                && self.sql_limit <= MAX_SQL_LIMIT
+                && self.sql_offset >= 0
+                && self.sql_offset <= MAX_SQL_OFFSET;
         let next_sql_decision = match self.sql_kind {
-            SqlSafeSelect => SqlAccepted,
+            SqlSafeSelect => {
+                if bounds_ok || !BLOCK_UNBOUNDED_SQL_LIMITS {
+                    SqlAccepted
+                } else {
+                    SqlRejected
+                }
+            },
             SqlWriteOrDdl => if BLOCK_SQL_MUTATIONS { SqlRejected } else { SqlAccepted },
             SqlCommentOrMulti => if BLOCK_SQL_MUTATIONS { SqlRejected } else { SqlAccepted },
+            SqlNonDecimalLimit => if BLOCK_UNBOUNDED_SQL_LIMITS { SqlRejected } else { SqlAccepted },
         };
         Self {
             ..self,
@@ -141,60 +171,133 @@ impl State {
 
     action next(self) -> State {
         any {
-            self.set_config(Unconfigured),
-            self.set_config(Malformed),
-            self.set_config(Valid),
+            self.set_config(Unconfigured, AllowlistMatches),
+            self.set_config(Malformed, AllowlistMatches),
+            self.set_config(Valid, AllowlistUnset),
+            self.set_config(Valid, AllowlistMatches),
+            self.set_config(Valid, AllowlistRejects),
+            self.set_config(Valid, AllowlistEmptyClosed),
             self.set_request(Missing, false, SafeRead),
             self.set_request(Missing, true, SafeRead),
             self.set_request(InvalidOrExpired, true, SameOriginWrite),
             self.set_request(KeysOutage, false, SafeRead),
-            self.set_request(ValidDisallowed, true, SafeRead),
-            self.set_request(ValidAllowed, false, SafeRead),
-            self.set_request(ValidAllowed, false, SameOriginWrite),
-            self.set_request(ValidAllowed, false, CrossSiteWrite),
+            self.set_request(ValidJwt, true, SafeRead),
+            self.set_request(ValidJwt, false, SameOriginWrite),
+            self.set_request(ValidJwt, false, CrossSiteWrite),
             self.evaluate_access(),
-            self.set_sql(SqlSafeSelect),
-            self.set_sql(SqlWriteOrDdl),
-            self.set_sql(SqlCommentOrMulti),
+            self.set_sql(SqlSafeSelect, 1, 0),
+            self.set_sql(SqlSafeSelect, MAX_SQL_LIMIT, MAX_SQL_OFFSET),
+            self.set_sql(SqlSafeSelect, 0, 0),
+            self.set_sql(SqlSafeSelect, MAX_SQL_LIMIT + 1, 0),
+            self.set_sql(SqlSafeSelect, MAX_SQL_LIMIT, MAX_SQL_OFFSET + 1),
+            self.set_sql(SqlWriteOrDdl, 10, 0),
+            self.set_sql(SqlCommentOrMulti, 10, 0),
+            self.set_sql(SqlNonDecimalLimit, 10, 0),
             self.evaluate_sql(),
             self.stutter(),
         }
     }
 
+    // 1. Access is granted ONLY when Access config is valid, JWT is verified,
+    //    allowlist permits (never rejected or empty-closed), and request is not a cross-site write.
     fn granted_implies_valid_access_and_jwt(self) -> Bool {
         if self.decision == Granted {
             self.config == Valid
-                && self.jwt == ValidAllowed
+                && self.jwt == ValidJwt
+                && (self.allowlist == AllowlistUnset || self.allowlist == AllowlistMatches)
                 && self.req_kind != CrossSiteWrite
         } else {
             true
         }
     }
 
-    fn sql_accepted_implies_safe_select(self) -> Bool {
+    // 2. Every HTTP refusal status matches its exact security failure class.
+    fn refusal_status_matches_failure_class(self) -> Bool {
+        match self.decision {
+            Pending => true,
+            Granted => true,
+            Denied404 => self.config == Unconfigured,
+            Denied503 => {
+                self.config == Malformed
+                    || (self.config == Valid && self.jwt == KeysOutage)
+            },
+            Denied401 => {
+                self.config == Valid
+                    && (self.jwt == Missing || self.jwt == InvalidOrExpired)
+            },
+            Denied403 => {
+                self.config == Valid
+                    && self.jwt == ValidJwt
+                    && (self.allowlist == AllowlistRejects
+                        || self.allowlist == AllowlistEmptyClosed
+                        || self.req_kind == CrossSiteWrite)
+            },
+        }
+    }
+
+    // 3. Read-only SQL is accepted ONLY for safe SELECT queries within strict LIMIT & OFFSET bounds.
+    fn sql_accepted_implies_safe_bounded_select(self) -> Bool {
         if self.sql_decision == SqlAccepted {
             self.sql_kind == SqlSafeSelect
+                && self.sql_limit >= 1
+                && self.sql_limit <= MAX_SQL_LIMIT
+                && self.sql_offset >= 0
+                && self.sql_offset <= MAX_SQL_OFFSET
         } else {
             true
         }
     }
+    fn bounds_valid() -> Bool {
+        MAX_SQL_LIMIT >= 1 && MAX_SQL_OFFSET >= 0
+    }
 }
 
 model fixed {
+    const MAX_SQL_LIMIT = 1000;
+    const MAX_SQL_OFFSET = 10000;
     const FAIL_CLOSED_UNCONFIGURED = true;
     const REQUIRE_VERIFIED_JWT = true;
     const ENFORCE_ALLOWLIST = true;
+    const ENFORCE_EMPTY_ALLOWLIST_CLOSED = true;
     const BLOCK_CROSS_SITE_WRITES = true;
     const BLOCK_SQL_MUTATIONS = true;
+    const BLOCK_UNBOUNDED_SQL_LIMITS = true;
     init = State::init;
     next = State::next;
     invariants = [
         State::granted_implies_valid_access_and_jwt,
-        State::sql_accepted_implies_safe_select,
+        State::refusal_status_matches_failure_class,
+        State::sql_accepted_implies_safe_bounded_select,
     ];
     inductive = [
         State::granted_implies_valid_access_and_jwt,
-        State::sql_accepted_implies_safe_select,
+        State::refusal_status_matches_failure_class,
+        State::sql_accepted_implies_safe_bounded_select,
+    ];
+    deadlock = false;
+}
+
+// Unbounded inductive proof model with symbolic MAX_SQL_LIMIT and MAX_SQL_OFFSET.
+model proof_fixed {
+    const FAIL_CLOSED_UNCONFIGURED = true;
+    const REQUIRE_VERIFIED_JWT = true;
+    const ENFORCE_ALLOWLIST = true;
+    const ENFORCE_EMPTY_ALLOWLIST_CLOSED = true;
+    const BLOCK_CROSS_SITE_WRITES = true;
+    const BLOCK_SQL_MUTATIONS = true;
+    const BLOCK_UNBOUNDED_SQL_LIMITS = true;
+    assumptions = [State::bounds_valid];
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::granted_implies_valid_access_and_jwt,
+        State::refusal_status_matches_failure_class,
+        State::sql_accepted_implies_safe_bounded_select,
+    ];
+    inductive = [
+        State::granted_implies_valid_access_and_jwt,
+        State::refusal_status_matches_failure_class,
+        State::sql_accepted_implies_safe_bounded_select,
     ];
     deadlock = false;
 }
@@ -217,6 +320,12 @@ model bug_allows_non_allowlisted_email {
     expect = invariant(State::granted_implies_valid_access_and_jwt);
 }
 
+model bug_empty_allowlist_fails_open {
+    ..fixed;
+    const ENFORCE_EMPTY_ALLOWLIST_CLOSED = false;
+    expect = invariant(State::granted_implies_valid_access_and_jwt);
+}
+
 model bug_allows_cross_site_write {
     ..fixed;
     const BLOCK_CROSS_SITE_WRITES = false;
@@ -226,7 +335,13 @@ model bug_allows_cross_site_write {
 model bug_allows_sql_mutation {
     ..fixed;
     const BLOCK_SQL_MUTATIONS = false;
-    expect = invariant(State::sql_accepted_implies_safe_select);
+    expect = invariant(State::sql_accepted_implies_safe_bounded_select);
+}
+
+model bug_allows_unbounded_sql_limit {
+    ..fixed;
+    const BLOCK_UNBOUNDED_SQL_LIMITS = false;
+    expect = invariant(State::sql_accepted_implies_safe_bounded_select);
 }
 
 test drive_access {
@@ -237,7 +352,7 @@ test drive_access {
     strategy = random;
     coverage = strict;
     seeds = 30;
-    steps = 50;
+    steps = 60;
 }
 
 test dst_access {
@@ -246,6 +361,6 @@ test dst_access {
     runtime = bun;
     entry = "specs/dst_access.ts";
     coverage = strict;
-    seeds = 50;
-    steps = 60;
+    seeds = 60;
+    steps = 70;
 }

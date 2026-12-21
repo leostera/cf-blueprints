@@ -14,6 +14,7 @@ import {
   type AccessEnv,
   type CheckAdminAccessOptions,
 } from "./access.js";
+import { recordAuditEventReliable } from "./console.js";
 import {
   handleAdminMcpRequest,
   listExposedMcpTools,
@@ -158,7 +159,12 @@ export async function handleAdminHttpRequest(
   try {
     if (path === "/admin/api/overview" && request.method === "GET") {
       const nowParam = url.searchParams.get("nowMs");
-      const nowMs = nowParam === null ? undefined : parseTimestampMs(Number(nowParam));
+      const nowMs =
+        nowParam === null
+          ? undefined
+          : nowParam.trim() === ""
+            ? parseTimestampMs(Number.NaN)
+            : parseTimestampMs(Number(nowParam));
       const [overview, waitlistStats] = await Promise.all([
         admin.getOverview(nowMs),
         waitlist !== null ? waitlist.getStats(nowMs) : Promise.resolve(null),
@@ -300,7 +306,12 @@ export async function handleAdminHttpRequest(
 
       if (path === "/admin/api/waitlist/stats" && request.method === "GET") {
         const nowParam = url.searchParams.get("nowMs");
-        const nowMs = nowParam === null ? undefined : parseTimestampMs(Number(nowParam));
+        const nowMs =
+          nowParam === null
+            ? undefined
+            : nowParam.trim() === ""
+              ? parseTimestampMs(Number.NaN)
+              : parseTimestampMs(Number(nowParam));
         return jsonOk(await waitlist.getStats(nowMs));
       }
 
@@ -332,7 +343,7 @@ export async function handleAdminHttpRequest(
           ...(respectCapsRaw === undefined ? {} : { respectCaps: respectCapsRaw }),
           ...(nowMs === undefined ? {} : { nowMs }),
         });
-        await admin.recordAuditEvent({
+        await recordAuditEventReliable(admin, {
           actorEmail,
           action: "waitlist.promote",
           target: "waitlist",
@@ -362,7 +373,7 @@ export async function handleAdminHttpRequest(
         }
         const nowMs = body["nowMs"] === undefined ? undefined : parseTimestampMs(body["nowMs"]);
         const res = await waitlist.admitEmails(emails, nowMs);
-        await admin.recordAuditEvent({
+        await recordAuditEventReliable(admin, {
           actorEmail,
           action: "waitlist.admit",
           target: "waitlist",
@@ -386,14 +397,22 @@ export async function handleAdminHttpRequest(
           throw new RangeError("Invalid URL-encoded email path segment");
         }
         const email = parseNormalizedEmail(decoded);
+        const nowParam = url.searchParams.get("nowMs");
+        const nowMs =
+          nowParam === null
+            ? undefined
+            : nowParam.trim() === ""
+              ? parseTimestampMs(Number.NaN)
+              : parseTimestampMs(Number(nowParam));
         const res = await waitlist.deleteLead(email);
         if (res.deleted) {
-          await admin.recordAuditEvent({
+          await recordAuditEventReliable(admin, {
             actorEmail,
             action: "waitlist.delete",
             target: email,
             result: "ok",
             detail: null,
+            ...(nowMs === undefined ? {} : { nowMs }),
           });
         }
         return jsonOk(res);
@@ -409,8 +428,9 @@ export async function handleAdminHttpRequest(
       ) {
         const body = await readJsonObject(request);
         const patch = parseWaitlistPolicyPatch(body);
+        const nowMs = body["nowMs"] === undefined ? undefined : parseTimestampMs(body["nowMs"]);
         const updated = await waitlist.setPolicy(patch);
-        await admin.recordAuditEvent({
+        await recordAuditEventReliable(admin, {
           actorEmail,
           action: "waitlist.set_policy",
           target: "waitlist:policy",
@@ -420,6 +440,7 @@ export async function handleAdminHttpRequest(
             totalCap: updated.totalCap,
             hourlyCap: updated.hourlyCap,
           },
+          ...(nowMs === undefined ? {} : { nowMs }),
         });
         return jsonOk(updated);
       }

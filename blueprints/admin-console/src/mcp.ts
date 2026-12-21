@@ -20,6 +20,7 @@
  * - `waitlist_set_policy`       (audited)
  */
 
+import { recordAuditEventReliable } from "./console.js";
 import { runReadOnlySql } from "./sql.js";
 import {
   isPlainRecord,
@@ -375,7 +376,7 @@ async function callTool(
           ...(respectCapsRaw === undefined ? {} : { respectCaps: respectCapsRaw }),
           ...(nowMs === undefined ? {} : { nowMs }),
         });
-        await ctx.admin.recordAuditEvent({
+        await recordAuditEventReliable(ctx.admin, {
           actorEmail: ctx.actorEmail,
           action: "waitlist.promote",
           target: "waitlist",
@@ -407,7 +408,7 @@ async function callTool(
         }
         const nowMs = args["nowMs"] === undefined ? undefined : parseTimestampMs(args["nowMs"]);
         const res = await ctx.waitlist.admitEmails(emails, nowMs);
-        await ctx.admin.recordAuditEvent({
+        await recordAuditEventReliable(ctx.admin, {
           actorEmail: ctx.actorEmail,
           action: "waitlist.admit",
           target: "waitlist",
@@ -430,7 +431,7 @@ async function callTool(
         const nowMs = args["nowMs"] === undefined ? undefined : parseTimestampMs(args["nowMs"]);
         const res = await ctx.waitlist.deleteLead(email);
         if (res.deleted) {
-          await ctx.admin.recordAuditEvent({
+          await recordAuditEventReliable(ctx.admin, {
             actorEmail: ctx.actorEmail,
             action: "waitlist.delete",
             target: email,
@@ -449,7 +450,7 @@ async function callTool(
         const patch = parseWaitlistPolicyPatch(args);
         const nowMs = args["nowMs"] === undefined ? undefined : parseTimestampMs(args["nowMs"]);
         const updated = await ctx.waitlist.setPolicy(patch);
-        await ctx.admin.recordAuditEvent({
+        await recordAuditEventReliable(ctx.admin, {
           actorEmail: ctx.actorEmail,
           action: "waitlist.set_policy",
           target: "waitlist:policy",

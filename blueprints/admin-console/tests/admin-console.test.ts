@@ -1,17 +1,24 @@
 import { env, SELF } from "cloudflare:test";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
+import { createMemoryKeystone } from "keystonedb/client";
 import { beforeEach, describe, expect, it } from "vitest";
 import type { AccessEnv } from "../src/access.js";
+import { ADMIN_TABLE, createAdminConsoleEngine } from "../src/console.js";
 import { handleAdminHttpRequest } from "../src/http.js";
+import { listExposedMcpTools } from "../src/mcp.js";
 import { runReadOnlySql, validateReadOnlySql } from "../src/sql.js";
 import {
   isPlainRecord,
   type AdminConsoleServiceApi,
   type AnalyticsSqlBindingLike,
+  type JsonValue,
+  type KeystoneTableLike,
+  type TupleKey,
   type WaitlistLeadLike,
   type WaitlistPolicyLike,
   type WaitlistRpcBinding,
 } from "../src/types.js";
+import { escapeHtml, renderAdminDashboardHtml } from "../src/view.js";
 
 const TEAM_DOMAIN = "acme.cloudflareaccess.com";
 const ACCESS_AUD = "a".repeat(64);
@@ -37,20 +44,26 @@ async function createTestAccessFixture() {
     readonly email?: string;
     readonly aud?: string;
     readonly iss?: string;
-    readonly expOffsetSec?: number;
+    readonly expOffsetSec?: number | null;
+    readonly nbfOffsetSec?: number;
   }): Promise<string> => {
     const nowSec = Math.floor(Date.now() / 1000);
     const payload: Record<string, unknown> = {};
     if (opts.email !== undefined) {
       payload["email"] = opts.email;
     }
-    return new SignJWT(payload)
+    let builder = new SignJWT(payload)
       .setProtectedHeader({ alg: "RS256", kid: "admin-console-test-kid" })
       .setIssuer(opts.iss ?? issuer)
       .setAudience(opts.aud ?? ACCESS_AUD)
-      .setIssuedAt(nowSec - 30)
-      .setExpirationTime(nowSec + (opts.expOffsetSec ?? 3600))
-      .sign(keyPair.privateKey);
+      .setIssuedAt(nowSec - 30);
+    if (opts.expOffsetSec !== null) {
+      builder = builder.setExpirationTime(nowSec + (opts.expOffsetSec ?? 3600));
+    }
+    if (opts.nbfOffsetSec !== undefined) {
+      builder = builder.setNotBefore(nowSec + opts.nbfOffsetSec);
+    }
+    return builder.sign(keyPair.privateKey);
   };
 
   const accessEnv: AccessEnv = {
@@ -692,5 +705,386 @@ describe("Fail-closed HTTP surface (/ , /admin/api/* , /mcp)", () => {
     expect(actions).toContain("waitlist.promote");
     expect(actions).toContain("waitlist.admit");
     expect(actions).toContain("waitlist.set_policy");
+  });
+});
+
+describe("Adversarial security & fault-recovery regressions", () => {
+  it("blocks CTEs, UNION, stacked queries, unicode/null bypasses, two-arg/hex/scientific LIMIT, unbounded OFFSET, FORMAT, EXPLAIN, VACUUM, and backslash breakouts while allowing benign string literals", () => {
+    const blockedPayloads = [
+      // CTEs & set operations
+      "WITH x AS (DELETE FROM events) SELECT * FROM x",
+      "WITH x AS (SELECT 1) SELECT * FROM x",
+      "SELECT * FROM (WITH x AS (SELECT 1) SELECT * FROM x) LIMIT 10",
+      "SELECT blob1 FROM events UNION SELECT secret FROM other_table LIMIT 10",
+      "SELECT blob1 FROM events UNION ALL SELECT blob1 FROM events LIMIT 10",
+      "SELECT blob1 FROM events INTERSECT SELECT blob1 FROM events LIMIT 10",
+      "SELECT blob1 FROM events EXCEPT SELECT blob1 FROM events LIMIT 10",
+      // Stacked queries & double semicolons
+      "SELECT 1 FROM events; SELECT 2 FROM events",
+      "SELECT 1 FROM events;;",
+      // Null bytes, control chars, & unicode whitespace / zero-width chars
+      "SELECT 1\u0000 FROM events",
+      "SELECT\u00a01 FROM events",
+      "SELECT\u200b1 FROM events",
+      "SELECT 1 FROM events\u3000LIMIT 10",
+      "SELECT 1\x07 FROM events",
+      // Two-arg MySQL/ClickHouse LIMIT & unbounded OFFSET
+      "SELECT * FROM events LIMIT 10, 50000",
+      "SELECT * FROM (SELECT * FROM events LIMIT 10, 50000) LIMIT 10",
+      "SELECT * FROM events LIMIT 1000 OFFSET 999999999",
+      "SELECT * FROM events LIMIT 1000 OFFSET 10001",
+      "SELECT * FROM events OFFSET 500",
+      // Non-decimal / hex / scientific / expression / zero / negative / ALL limits
+      "SELECT * FROM events LIMIT 0x1000",
+      "SELECT * FROM (SELECT * FROM events LIMIT 0x1000) LIMIT 10",
+      "SELECT * FROM events LIMIT 1e6",
+      "SELECT * FROM (SELECT * FROM events LIMIT 1e6) LIMIT 10",
+      "SELECT * FROM events LIMIT 0",
+      "SELECT * FROM events LIMIT -5",
+      "SELECT * FROM events LIMIT ALL",
+      "SELECT * FROM events LIMIT (100)",
+      "SELECT * FROM events LIMIT 10 + 99999",
+      "SELECT * FROM events LIMIT 10 BY blob1",
+      "SELECT * FROM events LIMIT 1001",
+      // Dangerous ClickHouse / SQLite / ANSI directives
+      "SELECT * FROM events INTO OUTFILE '/tmp/dump'",
+      "SELECT * FROM events FORMAT JSON",
+      "SELECT * FROM events FORMAT TabSeparated",
+      "SELECT * FROM events LIMIT 10 SETTINGS max_rows_to_read = 999999",
+      "EXPLAIN SELECT * FROM events",
+      "PRAGMA table_info(events)",
+      "ATTACH DATABASE ':memory:' AS aux",
+      "VACUUM",
+      // Quoted scope override & backslash lexer differential injection
+      'SELECT "accountTag" FROM events LIMIT 10',
+      "SELECT `zoneTag` FROM events LIMIT 10",
+      "SELECT * FROM events WHERE blob1 = 'x\\' AND blob2 = ' ; DROP TABLE events -- '",
+      "SELECT * FROM events WHERE blob1 = 'unterminated",
+    ];
+
+    for (const sql of blockedPayloads) {
+      expect(validateReadOnlySql(sql).ok, `Expected SQL to be rejected: ${sql}`).toBe(false);
+    }
+
+    // Benign string literals containing `--`, `;`, `#`, `/*`, keywords, and ANSI `''` quotes MUST pass
+    const allowedPayloads = [
+      "SELECT timestamp, blob1 FROM events WHERE blob2 = 'a--b;c#d/*e*/' LIMIT 20",
+      "SELECT timestamp, blob1 FROM events WHERE blob2 = 'query.delete' LIMIT 1000 OFFSET 10000",
+      "SELECT blob1 FROM events WHERE blob2 = 'it''s fine; still a literal' LIMIT 1;",
+      "SELECT * FROM (SELECT blob1 FROM events LIMIT 50) LIMIT 10 OFFSET 0",
+    ];
+    for (const sql of allowedPayloads) {
+      const checked = validateReadOnlySql(sql);
+      expect(checked.ok, `Expected benign SQL to pass: ${sql}`).toBe(true);
+    }
+  });
+
+  it("enforces write-ahead audit durability across mid-operation write faults, same-ms events, cross-ms duplicate IDs, and proxied waitlist audit retries", async () => {
+    const rawTable = createMemoryKeystone().open(ADMIN_TABLE);
+    let failStateWrite = false;
+    let seq = 0;
+
+    const faultTable: KeystoneTableLike = {
+      get: (key: TupleKey) => rawTable.get(key),
+      put: async (key: TupleKey, value: JsonValue, options?: { readonly ifAbsent?: true }) => {
+        if (failStateWrite && (key[0] === "saved_query" || key[0] === "unit")) {
+          failStateWrite = false;
+          throw new Error("injected state put fault");
+        }
+        return rawTable.put(key, value, options);
+      },
+      rm: async (key: TupleKey) => {
+        if (failStateWrite && (key[0] === "saved_query" || key[0] === "unit")) {
+          failStateWrite = false;
+          throw new Error("injected state rm fault");
+        }
+        return rawTable.rm(key);
+      },
+      count: (prefix: TupleKey) => rawTable.count(prefix),
+      scan: (prefix: TupleKey, options) => rawTable.scan(prefix, options),
+    };
+
+    const engine = createAdminConsoleEngine(faultTable, {
+      generateId: (prefix) => {
+        seq += 1;
+        return `${prefix}_t_${seq}`;
+      },
+    });
+
+    const sameMs = Date.UTC(2026, 6, 20, 12, 0, 0);
+
+    // 1. Multiple mutations in the EXACT same millisecond all persist distinct audit entries
+    await engine.saveQuery({
+      id: "q1",
+      name: "Same-ms Q1",
+      sql: "SELECT blob1 FROM events LIMIT 10",
+      actorEmail: OPERATOR_EMAIL,
+      nowMs: sameMs,
+    });
+    await engine.registerUnit({
+      slug: "waitlist",
+      name: "Waitlist",
+      actorEmail: OPERATOR_EMAIL,
+      nowMs: sameMs,
+    });
+    await engine.recordAuditEvent({
+      id: "explicit-same-ms",
+      actorEmail: OPERATOR_EMAIL,
+      action: "ops.ping",
+      target: "console",
+      result: "ok",
+      nowMs: sameMs,
+    });
+
+    const sameMsAudits = await engine.listAuditEvents({ limit: 100, order: "asc" });
+    expect(sameMsAudits).toHaveLength(3);
+    expect(sameMsAudits.every((e) => e.createdAt === sameMs)).toBe(true);
+
+    // 2. Duplicate explicit audit ID rejected BOTH at same-ms AND at a different timestamp
+    await expect(
+      engine.recordAuditEvent({
+        id: "explicit-same-ms",
+        actorEmail: "attacker@example.com",
+        action: "tamper",
+        target: "audit",
+        result: "ok",
+        nowMs: sameMs,
+      }),
+    ).rejects.toThrow(/append-only/i);
+
+    await expect(
+      engine.recordAuditEvent({
+        id: "explicit-same-ms",
+        actorEmail: "attacker@example.com",
+        action: "tamper",
+        target: "audit",
+        result: "ok",
+        nowMs: sameMs + 5000,
+      }),
+    ).rejects.toThrow(/append-only/i);
+
+    // 3. Mid-operation rm() fault on deleteSavedQuery: audit persists FIRST, query stays retryable!
+    failStateWrite = true;
+    await expect(
+      engine.deleteSavedQuery({ id: "q1", actorEmail: OPERATOR_EMAIL, nowMs: sameMs + 10 }),
+    ).rejects.toThrow("injected state rm fault");
+
+    // Query is STILL present (retryable!) and audit log recorded the attempt (never an unlogged delete!)
+    expect(await engine.listSavedQueries()).toHaveLength(1);
+    expect((await engine.getOverview()).auditCount).toBe(4);
+
+    // Retry completes deletion cleanly
+    const retryDel = await engine.deleteSavedQuery({
+      id: "q1",
+      actorEmail: OPERATOR_EMAIL,
+      nowMs: sameMs + 20,
+    });
+    expect(retryDel).toEqual({ deleted: true, id: "q1" });
+    expect(await engine.listSavedQueries()).toHaveLength(0);
+    expect((await engine.getOverview()).auditCount).toBe(5);
+
+    // 4. Proxied waitlist mutation retries transient audit failure idempotently (HTTP + MCP)
+    const { accessEnv, signToken } = await createTestAccessFixture();
+    const validToken = await signToken({ email: OPERATOR_EMAIL });
+    const waitlist = createInMemoryWaitlistStub();
+
+    let auditFailCount = 1;
+    const flakyAdmin: AdminConsoleServiceApi = {
+      ...engine,
+      async recordAuditEvent(input) {
+        if (auditFailCount > 0) {
+          auditFailCount -= 1;
+          throw new Error("transient keystone rpc error");
+        }
+        return engine.recordAuditEvent(input);
+      },
+    };
+
+    const promoteRes = await handleAdminHttpRequest(
+      new Request(`${LOOPBACK_ORIGIN}/admin/api/waitlist/promote`, {
+        method: "POST",
+        headers: {
+          "cf-access-jwt-assertion": validToken,
+          "content-type": "application/json",
+          "sec-fetch-site": "same-origin",
+        },
+        body: JSON.stringify({ count: 1, nowMs: sameMs + 30 }),
+      }),
+      accessEnv,
+      flakyAdmin,
+      { waitlist },
+    );
+    expect(promoteRes.status).toBe(200);
+    expect((await engine.getOverview()).auditCount).toBe(6);
+  });
+
+  it("hardens Access allowlist (case/whitespace/empty-closed), CSRF (Origin/Referer/Sec-Fetch-Site), and JWT claims (alg:none, missing exp, future nbf, wrong iss)", async () => {
+    const { accessEnv, signToken } = await createTestAccessFixture();
+    const admin = getAdminRpc();
+
+    // Mixed-case & whitespace allowlist matches case-insensitively
+    const mixedCaseEnv: AccessEnv = {
+      ...accessEnv,
+      ADMIN_ALLOWED_EMAILS: "  OPS@Example.COM ; \t lead@example.com  ",
+    };
+    const validToken = await signToken({ email: "Ops@Example.com" });
+    const okRes = await handleAdminHttpRequest(
+      new Request(`${LOOPBACK_ORIGIN}/admin/api/overview`, {
+        headers: { "cf-access-jwt-assertion": validToken },
+      }),
+      mixedCaseEnv,
+      admin,
+    );
+    expect(okRes.status).toBe(200);
+
+    // Explicitly empty / whitespace-only ADMIN_ALLOWED_EMAILS fails CLOSED with 403 (never opens!)
+    for (const emptyAllowlist of ["", "   ", " , ; \t "]) {
+      const closedRes = await handleAdminHttpRequest(
+        new Request(`${LOOPBACK_ORIGIN}/admin/api/overview`, {
+          headers: { "cf-access-jwt-assertion": validToken },
+        }),
+        { ...accessEnv, ADMIN_ALLOWED_EMAILS: emptyAllowlist },
+        admin,
+      );
+      expect(closedRes.status).toBe(403);
+    }
+
+    // Unset ADMIN_ALLOWED_EMAILS allows any verified Access user
+    const { ADMIN_ALLOWED_EMAILS: _ignored, ...unsetEnv } = accessEnv;
+    void _ignored;
+    const anyUserToken = await signToken({ email: INTRUDER_EMAIL });
+    expect(
+      (
+        await handleAdminHttpRequest(
+          new Request(`${LOOPBACK_ORIGIN}/admin/api/overview`, {
+            headers: { "cf-access-jwt-assertion": anyUserToken },
+          }),
+          unsetEnv,
+          admin,
+        )
+      ).status,
+    ).toBe(200);
+
+    // JWT edge cases: alg:none, missing exp, future nbf, wrong iss -> all 401
+    const nowSec = Math.floor(Date.now() / 1000);
+    const algNone =
+      Buffer.from(JSON.stringify({ alg: "none", typ: "JWT" })).toString("base64url") +
+      "." +
+      Buffer.from(
+        JSON.stringify({
+          email: OPERATOR_EMAIL,
+          iss: `https://${TEAM_DOMAIN}`,
+          aud: ACCESS_AUD,
+          exp: nowSec + 3600,
+        }),
+      ).toString("base64url") +
+      ".";
+    const missingExp = await signToken({ email: OPERATOR_EMAIL, expOffsetSec: null });
+    const futureNbf = await signToken({ email: OPERATOR_EMAIL, nbfOffsetSec: 300 });
+    const wrongIss = await signToken({
+      email: OPERATOR_EMAIL,
+      iss: "https://other.cloudflareaccess.com",
+    });
+
+    for (const badToken of [algNone, missingExp, futureNbf, wrongIss]) {
+      const res = await handleAdminHttpRequest(
+        new Request(`${LOOPBACK_ORIGIN}/admin/api/overview`, {
+          headers: {
+            "cf-access-jwt-assertion": badToken,
+            [SPOOFED_EMAIL_HEADER]: OPERATOR_EMAIL,
+          },
+        }),
+        accessEnv,
+        admin,
+      );
+      expect(res.status).toBe(401);
+    }
+
+    // CSRF edge cases: Origin: null, foreign Referer without Origin/Sec-Fetch-Site, Sec-Fetch-Site: same-site -> 403
+    const csrfHeaderSets: Array<Record<string, string>> = [
+      { origin: "null" },
+      { referer: `${EXTERNAL_ORIGIN}/csrf.html` },
+      { "sec-fetch-site": "same-site" },
+      { origin: EXTERNAL_ORIGIN },
+    ];
+    for (const extraHeaders of csrfHeaderSets) {
+      const csrfRes = await handleAdminHttpRequest(
+        new Request(`${LOOPBACK_ORIGIN}/admin/api/queries`, {
+          method: "POST",
+          headers: {
+            "cf-access-jwt-assertion": validToken,
+            "content-type": "application/json",
+            ...extraHeaders,
+          },
+          body: JSON.stringify({ name: "CSRF Test", sql: "SELECT 1" }),
+        }),
+        accessEnv,
+        admin,
+      );
+      expect(csrfRes.status).toBe(403);
+    }
+  });
+
+  it("escapes XSS payloads (</script>, <img onerror>, quotes, backticks) and handles invalid timestamps safely in SSR dashboard", () => {
+    const xssPayload = `</script><img src=x onerror=alert(1)>"'\``;
+    expect(escapeHtml(xssPayload)).toBe(
+      "&lt;/script&gt;&lt;img src=x onerror=alert(1)&gt;&quot;&#39;&#96;",
+    );
+
+    const html = renderAdminDashboardHtml({
+      origin: SELF_ORIGIN,
+      operatorEmail: `ops+${xssPayload}@example.com`,
+      overview: {
+        auditCount: 1,
+        savedQueryCount: 1,
+        registeredUnitCount: 1,
+        units: [
+          {
+            slug: `unit-${xssPayload}`,
+            name: `Unit ${xssPayload}`,
+            category: `ops-${xssPayload}`,
+            bindingName: `BIND_${xssPayload}`,
+            summary: `Summary ${xssPayload}`,
+            registeredBy: OPERATOR_EMAIL,
+            registeredAt: Date.UTC(2026, 6, 20),
+            updatedAt: Date.UTC(2026, 6, 20),
+          },
+        ],
+        capabilities: { waitlistBound: false, analyticsBound: true },
+        generatedAt: Date.UTC(2026, 6, 20),
+      },
+      auditEvents: [
+        {
+          id: "aud_xss",
+          actorEmail: `actor-${xssPayload}@example.com`,
+          action: `action.${xssPayload}`,
+          target: `target:${xssPayload}`,
+          result: "ok",
+          detail: null,
+          createdAt: Number.NaN,
+        },
+      ],
+      savedQueries: [
+        {
+          id: `qry-${xssPayload}`,
+          name: `Query ${xssPayload}`,
+          sql: `SELECT blob1 FROM events WHERE blob2 = '</script><img src=x onerror=alert(1)>''"\`' LIMIT 5`,
+          createdBy: `author-${xssPayload}@example.com`,
+          createdAt: Date.UTC(2026, 6, 20),
+          updatedAt: Date.UTC(2026, 6, 20),
+        },
+      ],
+      waitlistStats: null,
+      waitlistLeads: [],
+      mcpTools: listExposedMcpTools({ waitlistBound: false }),
+    });
+
+    // Only the static <script src="/console.js" defer></script> tag may appear unescaped
+    const scriptCloses = html.match(/<\/script>/gi) ?? [];
+    expect(scriptCloses).toHaveLength(1);
+    expect(html).not.toContain("<img ");
+    expect(html).toContain("&lt;/script&gt;&lt;img src=x onerror=alert(1)&gt;");
+    expect(html).toContain("&#96;");
+    expect(html).toContain("Invalid timestamp");
   });
 });

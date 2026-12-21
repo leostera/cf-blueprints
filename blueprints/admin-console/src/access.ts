@@ -106,11 +106,12 @@ export function parseAccessConfig(
 
 /**
  * Parses `ADMIN_ALLOWED_EMAILS`.
- * Returns `null` when unset (allow any Access-authenticated email).
- * Returns a Set (possibly empty -> fail-closed 403) when configured.
+ * Returns `null` when unset (`undefined`, allow any Access-authenticated email).
+ * Returns a Set (possibly empty -> fail-closed 403) whenever configured, including
+ * an explicitly empty/whitespace-only string (never fails open).
  */
 export function parseAllowedEmails(raw: string | undefined): ReadonlySet<string> | null {
-  if (!hasValue(raw) || raw === undefined) return null;
+  if (raw === undefined) return null;
   const allowed = new Set<string>();
   for (const part of raw.split(/[,;\s]+/)) {
     const trimmed = part.trim();
@@ -148,16 +149,43 @@ function isLoopbackRequest(request: Request): boolean {
 
 /** Rejects cross-site browser writes (Access cookies ride along on cross-site POST/PATCH/DELETE). */
 export function isCrossSiteWrite(request: Request): boolean {
-  if (request.method === "GET" || request.method === "HEAD") return false;
+  const method = request.method.toUpperCase();
+  if (method === "GET" || method === "HEAD") return false;
+
   const site = request.headers.get("sec-fetch-site");
-  if (site !== null && site !== "same-origin" && site !== "none") return true;
-  const origin = request.headers.get("origin");
-  if (origin === null) return false;
+  if (site !== null) {
+    const normalizedSite = site.trim().toLowerCase();
+    if (normalizedSite !== "same-origin" && normalizedSite !== "none") {
+      return true;
+    }
+  }
+
+  let requestOrigin: string;
   try {
-    return new URL(origin).origin !== new URL(request.url).origin;
+    requestOrigin = new URL(request.url).origin;
   } catch {
     return true;
   }
+
+  const origin = request.headers.get("origin");
+  if (origin !== null) {
+    try {
+      if (new URL(origin).origin !== requestOrigin) return true;
+    } catch {
+      return true;
+    }
+  }
+
+  const referer = request.headers.get("referer");
+  if (referer !== null) {
+    try {
+      if (new URL(referer).origin !== requestOrigin) return true;
+    } catch {
+      return true;
+    }
+  }
+
+  return false;
 }
 
 export interface RemoteKeysOptions {
@@ -223,6 +251,9 @@ export function createAccessVerifier(
           currentDate: now,
           clockTolerance: 10,
         });
+        if (typeof payload.exp !== "number" || !Number.isFinite(payload.exp)) {
+          return { valid: false, reason: "invalid" };
+        }
         return { valid: true, payload };
       } catch (error) {
         if (!(error instanceof KeysUnavailableError)) {
@@ -247,7 +278,11 @@ function verifierForEnv(env: AccessEnv, request: Request): JwtVerifier | null {
     hasValue(env.ACCESS_TEST_JWKS) && isLoopbackRequest(request)
       ? env.ACCESS_TEST_JWKS ?? null
       : null;
-  const cacheKey = `${env.ACCESS_TEAM_DOMAIN ?? ""}\0${env.ACCESS_AUD ?? ""}\0${testJwksRaw ?? ""}`;
+  const cacheKey = JSON.stringify([
+    env.ACCESS_TEAM_DOMAIN ?? null,
+    env.ACCESS_AUD ?? null,
+    testJwksRaw,
+  ]);
   if (cachedVerifier !== null && cachedVerifier.key === cacheKey) {
     return cachedVerifier.verifier;
   }

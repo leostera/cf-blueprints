@@ -10,6 +10,7 @@
 import { parseReadOnlySql } from "./sql.js";
 import {
   isJsonObject,
+  isPlainRecord,
   parseAction,
   parseActorEmail,
   parseAuditResult,
@@ -48,6 +49,14 @@ export const ADMIN_TABLE = "admin_console";
 
 function auditKey(createdAt: number, id: string): TupleKey {
   return ["audit", createdAt, id];
+}
+
+function auditIdKey(id: string): TupleKey {
+  return ["audit_id", id];
+}
+
+function isPutSwapResult(value: unknown): value is { readonly swapped: boolean } {
+  return isPlainRecord(value) && typeof value["swapped"] === "boolean";
 }
 
 function savedQueryKey(id: string): TupleKey {
@@ -188,6 +197,54 @@ export interface AdminConsoleEngineOptions {
   readonly generateId?: (prefix: string) => string;
 }
 
+export async function recordAuditEventReliable(
+  admin: AdminConsoleServiceApi,
+  input: RecordAuditEventInput,
+  maxAttempts = 3,
+): Promise<AuditEventRecord> {
+  const actorEmail = parseNormalizedEmail(input.actorEmail);
+  const action = parseAction(input.action);
+  const target = parseTarget(input.target);
+  const result = parseAuditResult(input.result);
+  const detail = parseDetail(input.detail);
+  const stableId = input.id !== undefined ? parseEntityId(input.id, "id") : generateId("aud");
+  const stableNowMs = parseTimestampMs(input.nowMs);
+  const stableInput: RecordAuditEventInput = {
+    actorEmail,
+    action,
+    target,
+    result,
+    detail,
+    id: stableId,
+    nowMs: stableNowMs,
+  };
+
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      // semguard: -typescript/no-await-in-loop -- bounded idempotent retry for proxied mutation audit durability
+      return await admin.recordAuditEvent(stableInput);
+    } catch (error) {
+      if (error instanceof RangeError) {
+        if (attempt > 1 && /already exists/i.test(error.message)) {
+          return {
+            id: stableId,
+            actorEmail,
+            action,
+            target,
+            result,
+            detail,
+            createdAt: stableNowMs,
+          };
+        }
+        throw error;
+      }
+      lastError = error;
+    }
+  }
+  throw lastError;
+}
+
 export function createAdminConsoleEngine(
   table: KeystoneTableLike,
   options: AdminConsoleEngineOptions = {},
@@ -198,6 +255,47 @@ export function createAdminConsoleEngine(
     analyticsBound: false,
   };
 
+  async function appendAuditRecord(record: AuditEventRecord): Promise<AuditEventRecord> {
+    const idKey = auditIdKey(record.id);
+    const key = auditKey(record.createdAt, record.id);
+
+    // Enforce global audit ID uniqueness across all timestamps (including same-ms and cross-ms).
+    const existingIdRes = await table.get(idKey);
+    if (existingIdRes.found) {
+      const reservedCreatedAt =
+        isJsonObject(existingIdRes.value) && typeof existingIdRes.value["createdAt"] === "number"
+          ? existingIdRes.value["createdAt"]
+          : null;
+      if (reservedCreatedAt !== record.createdAt) {
+        throw new RangeError("Audit event already exists (audit log is strictly append-only)");
+      }
+      const existingAudit = await table.get(key);
+      if (existingAudit.found) {
+        throw new RangeError("Audit event already exists (audit log is strictly append-only)");
+      }
+    } else {
+      const reserveRes = await table.put(
+        idKey,
+        { id: record.id, createdAt: record.createdAt },
+        { ifAbsent: true },
+      );
+      if (isPutSwapResult(reserveRes) && !reserveRes.swapped) {
+        throw new RangeError("Audit event already exists (audit log is strictly append-only)");
+      }
+    }
+
+    const existing = await table.get(key);
+    if (existing.found) {
+      throw new RangeError("Audit event already exists (audit log is strictly append-only)");
+    }
+
+    const putRes = await table.put(key, toJsonAudit(record), { ifAbsent: true });
+    if (isPutSwapResult(putRes) && !putRes.swapped) {
+      throw new RangeError("Audit event already exists (audit log is strictly append-only)");
+    }
+    return record;
+  }
+
   async function appendAuditEvent(input: RecordAuditEventInput): Promise<AuditEventRecord> {
     const actorEmail = parseNormalizedEmail(input.actorEmail);
     const action = parseAction(input.action);
@@ -206,12 +304,6 @@ export function createAdminConsoleEngine(
     const detail = parseDetail(input.detail);
     const createdAt = parseTimestampMs(input.nowMs);
     const id = input.id !== undefined ? parseEntityId(input.id, "id") : nextId("aud");
-
-    const key = auditKey(createdAt, id);
-    const existing = await table.get(key);
-    if (existing.found) {
-      throw new RangeError("Audit event already exists (audit log is strictly append-only)");
-    }
 
     const record: AuditEventRecord = {
       id,
@@ -222,8 +314,7 @@ export function createAdminConsoleEngine(
       detail,
       createdAt,
     };
-    await table.put(key, toJsonAudit(record));
-    return record;
+    return appendAuditRecord(record);
   }
 
   return {
@@ -274,10 +365,10 @@ export function createAdminConsoleEngine(
         createdAt: nowMs,
       };
 
-      await Promise.all([
-        table.put(savedQueryKey(id), toJsonSavedQuery(record)),
-        table.put(auditKey(nowMs, auditId), toJsonAudit(auditRecord)),
-      ]);
+      // Write-ahead audit: durably persist the audit record BEFORE mutating state so
+      // mid-operation write faults can never leave an unlogged mutation.
+      await appendAuditRecord(auditRecord);
+      await table.put(savedQueryKey(id), toJsonSavedQuery(record));
       return record;
     },
 
@@ -313,10 +404,10 @@ export function createAdminConsoleEngine(
         createdAt: nowMs,
       };
 
-      await Promise.all([
-        table.rm(savedQueryKey(id)),
-        table.put(auditKey(nowMs, auditId), toJsonAudit(auditRecord)),
-      ]);
+      // Write-ahead audit: durably persist the audit record BEFORE removing the query so
+      // a mid-operation fault on rm() still leaves the query retryable and never loses the audit.
+      await appendAuditRecord(auditRecord);
+      await table.rm(savedQueryKey(id));
       return { deleted: true, id };
     },
 
@@ -355,10 +446,9 @@ export function createAdminConsoleEngine(
         createdAt: nowMs,
       };
 
-      await Promise.all([
-        table.put(unitKey(slug), toJsonUnit(record)),
-        table.put(auditKey(nowMs, auditId), toJsonAudit(auditRecord)),
-      ]);
+      // Write-ahead audit: durably persist the audit record BEFORE mutating unit registry.
+      await appendAuditRecord(auditRecord);
+      await table.put(unitKey(slug), toJsonUnit(record));
       return record;
     },
 
@@ -394,10 +484,9 @@ export function createAdminConsoleEngine(
         createdAt: nowMs,
       };
 
-      await Promise.all([
-        table.rm(unitKey(slug)),
-        table.put(auditKey(nowMs, auditId), toJsonAudit(auditRecord)),
-      ]);
+      // Write-ahead audit: durably persist the audit record BEFORE removing the unit.
+      await appendAuditRecord(auditRecord);
+      await table.rm(unitKey(slug));
       return { deleted: true, slug };
     },
 

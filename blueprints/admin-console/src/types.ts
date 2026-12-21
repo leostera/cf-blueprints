@@ -7,7 +7,11 @@ export type AuditResultStatus = "ok" | "denied" | "error";
 
 export interface KeystoneTableLike {
   get(key: TupleKey): Promise<{ readonly found: boolean; readonly value?: JsonValue | undefined }>;
-  put(key: TupleKey, value: JsonValue): Promise<unknown>;
+  put(
+    key: TupleKey,
+    value: JsonValue,
+    options?: { readonly ifAbsent?: true },
+  ): Promise<unknown>;
   rm(key: TupleKey): Promise<unknown>;
   count(prefix: TupleKey): Promise<{ readonly count: number }>;
   scan(

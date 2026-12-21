@@ -91,7 +91,14 @@ All endpoints require a valid Cloudflare Access JWT:
 
 ```sh
 bun install
-bun run check
+bun run typecheck
+bun run test
+bun run specs:check
+bun run specs:prove
+bun run specs:test
+bun run semguard:check
 bun run build
 bun run deploy
 ```
+
+(`bun run check` runs typecheck, Vitest, `specs:check`, `specs:prove`, `specs:test`, and `semguard:check` together.)
