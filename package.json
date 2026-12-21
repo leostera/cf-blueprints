@@ -1,0 +1,30 @@
+{
+  "name": "cf-blueprints-workspace",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "packageManager": "bun@1.4.5",
+  "engines": {
+    "bun": ">=1.4.0",
+    "node": ">=22"
+  },
+  "workspaces": [
+    "packages/*",
+    "blueprints/*",
+    "examples/*"
+  ],
+  "devDependencies": {
+    "@types/bun": "^1.3.10",
+    "@types/node": "^25.6.0",
+    "typescript": "^5.9.3"
+  },
+  "scripts": {
+    "build": "bun run --cwd packages/core build && bun run --cwd packages/cli build",
+    "typecheck": "bun run build && bun run --cwd packages/core typecheck && bun run --cwd packages/cli typecheck",
+    "test": "bun run build && bun test",
+    "semguard:check": "PATH=\"$HOME/.cargo/bin:$PATH\" semguard check",
+    "specs:check": "bun scripts/specs-check.ts",
+    "check": "bun run typecheck && bun test && bun run specs:check && bun run semguard:check",
+    "cli": "bun run packages/cli/src/bin.ts"
+  }
+}

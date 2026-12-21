@@ -1,0 +1,16 @@
+% Cloudflare Worker configs must keep workersDev: false and previewUrls: false.
+%
+% Workers must only be exposed on approved custom domains, never on *.workers.dev or preview URLs.
+ts:property(_, Key, Val),
+matchesRegex(Key, "^(workersDev|previewUrls)$"),
+ts:expr(Val, _, _, Text, File, Line),
+endsWith(File, "cloudflare.config.ts"),
+Text != "false";
+ts:expr(Obj, _, "object", _, File, Line),
+endsWith(File, "cloudflare.config.ts"),
+ts:property(Obj, "entrypoint", _),
+!ts:property(Obj, "workersDev", _);
+ts:expr(Obj, _, "object", _, File, Line),
+endsWith(File, "cloudflare.config.ts"),
+ts:property(Obj, "entrypoint", _),
+!ts:property(Obj, "previewUrls", _)
