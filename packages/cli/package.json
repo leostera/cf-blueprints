@@ -1,0 +1,44 @@
+{
+  "name": "cf-blueprints",
+  "version": "0.1.0",
+  "license": "MIT",
+  "description": "CLI for discovering, copying, and integrating prebuilt Cloudflare Workers blueprints.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/leostera/cf-blueprints.git",
+    "directory": "packages/cli"
+  },
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "bin": {
+    "cf-blueprints": "./dist/bin.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "blueprints",
+    "README.md",
+    "LICENSE"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "dependencies": {
+    "@cf-blueprints/core": "workspace:*"
+  },
+  "scripts": {
+    "sync:blueprints": "bun scripts/sync-blueprints.ts",
+    "build": "node --input-type=module -e \"import { rmSync } from 'node:fs'; rmSync('dist', { recursive: true, force: true })\" && tsc -p tsconfig.build.json && bun scripts/sync-blueprints.ts",
+    "prepack": "bun run build",
+    "typecheck": "tsc --noEmit",
+    "test": "bun test"
+  }
+}
