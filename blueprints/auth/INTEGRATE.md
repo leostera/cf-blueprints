@@ -113,7 +113,14 @@ Operator endpoints:
 
 ```sh
 bun install
-bun run check
+bun run typecheck
+bun run test
+bun run specs:check
+bun run specs:prove
+bun run specs:test
+bun run semguard:check
 bun run build
 bun run deploy
 ```
+
+Or run all verification gates in one command with `bun run check && bun run build`.

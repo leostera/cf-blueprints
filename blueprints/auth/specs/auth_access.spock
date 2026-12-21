@@ -4,15 +4,15 @@
 // 2. Malformed Access config: partial or invalid teamDomain/aud fails closed (503).
 // 3. JWKS unavailability: network/JWKS fetch failures fail closed (503).
 // 4. Cryptographic JWT requirement: missing, invalid, expired, or wrong-aud JWTs
-//    are refused even when a spoofed email header is supplied by the caller.
-// 5. Cross-site write protection: cross-site mutations are refused (403) even with
-//    a valid Access JWT.
-// 6. Verified grant only: operator access is granted if and only if Access config is
-//    valid, JWKS keys are available, the JWT is cryptographically verified (right
-//    signature/issuer/aud, not expired, email allowed), and the request is not a
-//    cross-site write.
+//    are refused (401) even when a spoofed email header is supplied by the caller.
+// 5. Allowlist & cross-site write protection: non-allowlisted emails and cross-site
+//    mutations are refused (403) even with a valid Access JWT.
+// 6. Verified grant iff authorized & exact evaluation conservation:
+//    granted_count + denied_count == total_evaluations (unbounded Int proof).
 
+const MAX_EVALS: Int;
 const FAIL_CLOSED_UNCONFIGURED: Bool;
+const FAIL_CLOSED_MALFORMED: Bool;
 const REQUIRE_VERIFIED_JWT: Bool;
 const BLOCK_CROSS_SITE_WRITES: Bool;
 const FAIL_CLOSED_KEYS_UNAVAILABLE: Bool;
@@ -28,9 +28,16 @@ struct State {
     spoofed_email_header: Bool,
     req_kind: RequestKind,
     decision: HttpDecision,
+    granted_count: Int,
+    denied_count: Int,
+    total_evaluations: Int,
 }
 
 impl State {
+    fn params_valid() -> Bool {
+        MAX_EVALS >= 1
+    }
+
     action init() -> State {
         State {
             config: Unconfigured,
@@ -38,6 +45,9 @@ impl State {
             spoofed_email_header: false,
             req_kind: SafeRead,
             decision: Pending,
+            granted_count: 0,
+            denied_count: 0,
+            total_evaluations: 0,
         }
     }
 
@@ -65,9 +75,10 @@ impl State {
     }
 
     action evaluate_access(self) -> State {
+        require self.total_evaluations < MAX_EVALS;
         let next_decision = match self.config {
             Unconfigured => if FAIL_CLOSED_UNCONFIGURED { Denied404 } else { Granted },
-            Malformed => Denied503,
+            Malformed => if FAIL_CLOSED_MALFORMED { Denied503 } else { Granted },
             Valid => {
                 match self.jwt {
                     KeysUnavailable => if FAIL_CLOSED_KEYS_UNAVAILABLE { Denied503 } else { Granted },
@@ -82,9 +93,13 @@ impl State {
                 }
             }
         };
+        let is_grant = next_decision == Granted;
         Self {
             ..self,
             decision: next_decision,
+            granted_count: if is_grant { self.granted_count + 1 } else { self.granted_count },
+            denied_count: if is_grant { self.denied_count } else { self.denied_count + 1 },
+            total_evaluations: self.total_evaluations + 1,
         }
     }
 
@@ -110,6 +125,7 @@ impl State {
         }
     }
 
+    // Structural invariant 1: Grant occurs ONLY when config is valid, JWT is verified & allowed, and request is not cross-site write.
     fn granted_implies_valid_access_and_jwt(self) -> Bool {
         if self.decision == Granted {
             self.config == Valid
@@ -119,40 +135,118 @@ impl State {
             true
         }
     }
+
+    // Structural invariant 2: Exact fail-closed status codes for every evaluated decision.
+    fn refusal_status_exactness(self) -> Bool {
+        if self.decision == Pending {
+            true
+        } else {
+            match self.config {
+                Unconfigured => self.decision == Denied404,
+                Malformed => self.decision == Denied503,
+                Valid => match self.jwt {
+                    KeysUnavailable => self.decision == Denied503,
+                    Missing => self.decision == Denied401,
+                    InvalidOrExpired => self.decision == Denied401,
+                    ValidDisallowed => self.decision == Denied403,
+                    ValidAllowed => if self.req_kind == CrossSiteWrite {
+                        self.decision == Denied403
+                    } else {
+                        self.decision == Granted
+                    },
+                },
+            }
+        }
+    }
+
+    // Structural invariant 3: Evaluation counter conservation & non-negativity (unbounded Int).
+    fn evaluation_count_conservation(self) -> Bool {
+        self.granted_count >= 0
+            && self.denied_count >= 0
+            && self.total_evaluations >= 0
+            && self.total_evaluations <= MAX_EVALS
+            && self.granted_count + self.denied_count == self.total_evaluations
+            && (if self.decision == Granted { self.granted_count >= 1 } else { true })
+            && (if self.decision != Pending && self.decision != Granted { self.denied_count >= 1 } else { true })
+    }
 }
 
 model fixed {
+    const MAX_EVALS = 100;
     const FAIL_CLOSED_UNCONFIGURED = true;
+    const FAIL_CLOSED_MALFORMED = true;
     const REQUIRE_VERIFIED_JWT = true;
     const BLOCK_CROSS_SITE_WRITES = true;
     const FAIL_CLOSED_KEYS_UNAVAILABLE = true;
     init = State::init;
     next = State::next;
-    invariants = [State::granted_implies_valid_access_and_jwt];
-    inductive = [State::granted_implies_valid_access_and_jwt];
+    invariants = [
+        State::granted_implies_valid_access_and_jwt,
+        State::refusal_status_exactness,
+        State::evaluation_count_conservation,
+    ];
+    inductive = [
+        State::granted_implies_valid_access_and_jwt,
+        State::refusal_status_exactness,
+        State::evaluation_count_conservation,
+    ];
+    deadlock = false;
+}
+
+// Unbounded inductive proof over arbitrary symbolic MAX_EVALS >= 1.
+model proof_fixed {
+    const FAIL_CLOSED_UNCONFIGURED = true;
+    const FAIL_CLOSED_MALFORMED = true;
+    const REQUIRE_VERIFIED_JWT = true;
+    const BLOCK_CROSS_SITE_WRITES = true;
+    const FAIL_CLOSED_KEYS_UNAVAILABLE = true;
+    assumptions = [State::params_valid];
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::granted_implies_valid_access_and_jwt,
+        State::refusal_status_exactness,
+        State::evaluation_count_conservation,
+    ];
+    inductive = [
+        State::granted_implies_valid_access_and_jwt,
+        State::refusal_status_exactness,
+        State::evaluation_count_conservation,
+    ];
     deadlock = false;
 }
 
 model bug_open_without_access_config {
     ..fixed;
+    const MAX_EVALS = 4;
     const FAIL_CLOSED_UNCONFIGURED = false;
+    expect = invariant(State::granted_implies_valid_access_and_jwt);
+}
+
+model bug_malformed_config_grants {
+    ..fixed;
+    const MAX_EVALS = 4;
+    const FAIL_CLOSED_MALFORMED = false;
     expect = invariant(State::granted_implies_valid_access_and_jwt);
 }
 
 model bug_trusts_spoofed_email_header {
     ..fixed;
+    const MAX_EVALS = 4;
     const REQUIRE_VERIFIED_JWT = false;
     expect = invariant(State::granted_implies_valid_access_and_jwt);
 }
 
 model bug_allows_cross_site_write {
     ..fixed;
+    const MAX_EVALS = 4;
     const BLOCK_CROSS_SITE_WRITES = false;
     expect = invariant(State::granted_implies_valid_access_and_jwt);
 }
 
 model bug_grants_when_keys_unavailable {
     ..fixed;
+    const MAX_EVALS = 4;
     const FAIL_CLOSED_KEYS_UNAVAILABLE = false;
     expect = invariant(State::granted_implies_valid_access_and_jwt);
 }

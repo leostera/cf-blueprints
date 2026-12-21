@@ -20,7 +20,16 @@ import {
   CLOUDFLARE_OAUTH_PROVIDER,
   exchangeOAuthCode,
 } from "../src/oauth.js";
-import { isJsonObject, isPlainRecord, type AuthServiceApi } from "../src/types.js";
+import {
+  isJsonObject,
+  isPlainRecord,
+  type AuthServiceApi,
+  type JsonValue,
+  type KeystonePutOptions,
+  type KeystoneRmOptions,
+  type KeystoneTableLike,
+  type TupleKey,
+} from "../src/types.js";
 
 const TEAM_DOMAIN = "acme.cloudflareaccess.com";
 const ACCESS_AUD = "a".repeat(64);
@@ -744,5 +753,418 @@ describe("Auth Workers RPC + embedded KeystoneDB DOs", () => {
       false,
     );
     expect(await auth.getUser({ userId: login.user.id })).toBeNull();
+
+    // 9. Empty nowMs query param returns 400 (never silently parsed as epoch 0)
+    const emptyNowRes = await handleOperatorHttpRequest(
+      new Request(`${LOOPBACK_ORIGIN}/admin/api/stats?nowMs=`, {
+        headers: { "cf-access-jwt-assertion": opJwt },
+      }),
+      accessEnv,
+      auth,
+    );
+    expect(emptyNowRes.status).toBe(400);
+  });
+
+  it("adversarially enforces OTP lockout cooldown preservation, resend invalidation, and post-consume mid-write safety", async () => {
+    const baseMs = Date.UTC(2026, 6, 11, 10, 0, 0);
+    const rawTable = createMemoryKeystone({ now: () => baseMs }).open(AUTH_TABLE);
+
+    let failWriteKeyPrefix: string | null = null;
+    const faultTable: KeystoneTableLike = {
+      get: (k) => rawTable.get(k),
+      put: async (k: TupleKey, v: JsonValue, opts?: KeystonePutOptions) => {
+        if (failWriteKeyPrefix !== null && k[0] === failWriteKeyPrefix) {
+          failWriteKeyPrefix = null;
+          throw new Error("injected mid-write put fault");
+        }
+        return rawTable.put(k, v, opts);
+      },
+      rm: async (k: TupleKey, opts?: KeystoneRmOptions) => {
+        if (failWriteKeyPrefix !== null && k[0] === failWriteKeyPrefix) {
+          failWriteKeyPrefix = null;
+          throw new Error("injected mid-write rm fault");
+        }
+        return rawTable.rm(k, opts);
+      },
+      count: (p) => rawTable.count(p),
+      scan: (p, opts) => rawTable.scan(p, opts),
+    };
+
+    const engine = createAuthEngine(faultTable, {
+      config: { otpMaxAttempts: 3, otpCooldownMs: 30_000, otpTtlMs: 600_000 },
+    });
+
+    // 1. Exhaust MAX_ATTEMPTS -> right code MUST fail AND immediate resend MUST hit cooldown!
+    const s1 = await engine.startEmailChallenge({ email: "lockout@example.com", nowMs: baseMs });
+    expect(s1.sent).toBe(true);
+    if (!s1.sent) throw new Error("expected OTP");
+    const wrong = s1.code === "000000" ? "111111" : "000000";
+
+    for (let i = 1; i <= 2; i += 1) {
+      // semguard: -typescript/no-await-in-loop -- sequential attempt count verification
+      const r = await engine.verifyEmailChallenge({
+        email: "lockout@example.com",
+        code: wrong,
+        nowMs: baseMs + i * 1000,
+      });
+      expect(r.verified).toBe(false);
+      if (!r.verified) expect(r.reason).toBe("invalid_code");
+    }
+    const third = await engine.verifyEmailChallenge({
+      email: "lockout@example.com",
+      code: wrong,
+      nowMs: baseMs + 3000,
+    });
+    expect(third.verified).toBe(false);
+    if (!third.verified) expect(third.reason).toBe("max_attempts");
+
+    // Submitting right code after lockout MUST fail
+    const rightAfterLockout = await engine.verifyEmailChallenge({
+      email: "lockout@example.com",
+      code: s1.code,
+      nowMs: baseMs + 4000,
+    });
+    expect(rightAfterLockout.verified).toBe(false);
+
+    // Immediate resend within 30s cooldown after lockout MUST be blocked (no cooldown bypass!)
+    const bypassAttempt = await engine.startEmailChallenge({
+      email: "lockout@example.com",
+      nowMs: baseMs + 5000,
+    });
+    expect(bypassAttempt.sent).toBe(false);
+    if (!bypassAttempt.sent) expect(bypassAttempt.reason).toBe("cooldown");
+
+    // Resend after cooldown succeeds -> old code invalidated & attempts reset
+    const s2 = await engine.startEmailChallenge({
+      email: "lockout@example.com",
+      nowMs: baseMs + 35_000,
+    });
+    expect(s2.sent).toBe(true);
+    if (!s2.sent) throw new Error("expected resend after cooldown");
+
+    // Wrong attempt on s2 -> then resend again after another cooldown resets attempts & invalidates s2
+    const badOnS2 = await engine.verifyEmailChallenge({
+      email: "lockout@example.com",
+      code: s2.code === "000000" ? "222222" : "000000",
+      nowMs: baseMs + 36_000,
+    });
+    expect(badOnS2.verified).toBe(false);
+    if (!badOnS2.verified) expect(badOnS2.attemptsRemaining).toBe(2);
+
+    const s3 = await engine.startEmailChallenge({
+      email: "lockout@example.com",
+      nowMs: baseMs + 70_000,
+    });
+    expect(s3.sent).toBe(true);
+    if (!s3.sent) throw new Error("expected second resend");
+
+    if (s2.code !== s3.code) {
+      const oldCodeRes = await engine.verifyEmailChallenge({
+        email: "lockout@example.com",
+        code: s2.code,
+        nowMs: baseMs + 71_000,
+      });
+      expect(oldCodeRes.verified).toBe(false);
+      if (!oldCodeRes.verified) {
+        expect(oldCodeRes.reason).toBe("invalid_code");
+        expect(oldCodeRes.attemptsRemaining).toBe(2);
+      }
+    }
+
+    // 2. Mid-write fault in verifyEmailChallenge AFTER deleting OTP (failing on session write):
+    //    - single-use OTP stays dead (cannot replay)
+    //    - ZERO ghost sessions created in ["session"] or ["user_sessions"]
+    failWriteKeyPrefix = "session";
+    await expect(
+      engine.verifyEmailChallenge({
+        email: "lockout@example.com",
+        code: s3.code,
+        nowMs: baseMs + 72_000,
+      }),
+    ).rejects.toThrow("injected mid-write put fault");
+
+    const replayAfterFault = await engine.verifyEmailChallenge({
+      email: "lockout@example.com",
+      code: s3.code,
+      nowMs: baseMs + 73_000,
+    });
+    expect(replayAfterFault.verified).toBe(false);
+    if (!replayAfterFault.verified) expect(replayAfterFault.reason).toBe("not_found");
+
+    const sessionsAfterFault = await rawTable.scan(["session"], { limit: 10 });
+    const userSessionsAfterFault = await rawTable.scan(["user_sessions"], { limit: 10 });
+    expect(sessionsAfterFault.entries.length).toBe(0);
+    expect(userSessionsAfterFault.entries.length).toBe(0);
+  });
+
+  it("adversarially tests handle change, release, hijacking prevention, and mid-write fault recovery", async () => {
+    const baseMs = Date.UTC(2026, 6, 11, 11, 0, 0);
+    const rawTable = createMemoryKeystone({ now: () => baseMs }).open(AUTH_TABLE);
+
+    let failNextKeyPrefix: string | null = null;
+    let failOp: "put" | "rm" | null = null;
+    const faultTable: KeystoneTableLike = {
+      get: (k) => rawTable.get(k),
+      put: async (k: TupleKey, v: JsonValue, opts?: KeystonePutOptions) => {
+        if (failOp === "put" && failNextKeyPrefix !== null && k[0] === failNextKeyPrefix) {
+          failOp = null;
+          failNextKeyPrefix = null;
+          throw new Error("injected handle put fault");
+        }
+        return rawTable.put(k, v, opts);
+      },
+      rm: async (k: TupleKey, opts?: KeystoneRmOptions) => {
+        if (failOp === "rm" && failNextKeyPrefix !== null && k[0] === failNextKeyPrefix) {
+          failOp = null;
+          failNextKeyPrefix = null;
+          throw new Error("injected handle rm fault");
+        }
+        return rawTable.rm(k, opts);
+      },
+      count: (p) => rawTable.count(p),
+      scan: (p, opts) => rawTable.scan(p, opts),
+    };
+    const engine = createAuthEngine(faultTable);
+
+    // Create User A and User B
+    const otpA = await engine.startEmailChallenge({ email: "ha@example.com", nowMs: baseMs });
+    if (!otpA.sent) throw new Error("expected otpA");
+    const loginA = await engine.verifyEmailChallenge({ email: "ha@example.com", code: otpA.code, nowMs: baseMs + 10 });
+    if (!loginA.verified) throw new Error("expected loginA");
+
+    const otpB = await engine.startEmailChallenge({ email: "hb@example.com", nowMs: baseMs + 20 });
+    if (!otpB.sent) throw new Error("expected otpB");
+    const loginB = await engine.verifyEmailChallenge({ email: "hb@example.com", code: otpB.code, nowMs: baseMs + 30 });
+    if (!loginB.verified) throw new Error("expected loginB");
+
+    // 1. User A claims "alice", then changes to "alice2": "alice" MUST be released cleanly
+    const c1 = await engine.claimHandle({ userId: loginA.user.id, handle: "alice", nowMs: baseMs + 40 });
+    expect(c1.claimed).toBe(true);
+    const c2 = await engine.claimHandle({ userId: loginA.user.id, handle: "alice2", nowMs: baseMs + 50 });
+    expect(c2.claimed).toBe(true);
+
+    expect(await engine.getUser({ handle: "alice" })).toBeNull();
+    expect((await engine.getUser({ handle: "alice2" }))?.user.id).toBe(loginA.user.id);
+    expect((await rawTable.get(["handle", "alice"])).found).toBe(false);
+
+    // User B cannot hijack "alice2", but CAN claim released "alice"
+    const hijack = await engine.claimHandle({ userId: loginB.user.id, handle: "alice2", nowMs: baseMs + 60 });
+    expect(hijack.claimed).toBe(false);
+    if (!hijack.claimed) expect(hijack.reason).toBe("handle_taken");
+
+    const claimReleased = await engine.claimHandle({ userId: loginB.user.id, handle: "alice", nowMs: baseMs + 70 });
+    expect(claimReleased.claimed).toBe(true);
+
+    // 2. Mid-write fault between putting ["handle", "alice3"] and updating ["user", A]:
+    failOp = "put";
+    failNextKeyPrefix = "user";
+    await expect(
+      engine.claimHandle({ userId: loginA.user.id, handle: "alice3", nowMs: baseMs + 80 }),
+    ).rejects.toThrow("injected handle put fault");
+
+    // Uncommitted "alice3" MUST NOT appear as owned in getUser({ handle: "alice3" })
+    expect(await engine.getUser({ handle: "alice3" })).toBeNull();
+    expect((await engine.getUser({ handle: "alice2" }))?.user.id).toBe(loginA.user.id);
+
+    // Even if User A now switches to "alice4" instead of retrying "alice3", BOTH "alice2" AND "alice3" are released!
+    const c4 = await engine.claimHandle({ userId: loginA.user.id, handle: "alice4", nowMs: baseMs + 90 });
+    expect(c4.claimed).toBe(true);
+    expect((await rawTable.get(["handle", "alice2"])).found).toBe(false);
+    expect((await rawTable.get(["handle", "alice3"])).found).toBe(false);
+    expect((await rawTable.get(["handle", "alice4"])).found).toBe(true);
+
+    // 3. Mid-write fault AFTER updating ["user", A] to "alice5" BEFORE releasing ["handle", "alice4"]:
+    failOp = "rm";
+    failNextKeyPrefix = "handle";
+    await expect(
+      engine.claimHandle({ userId: loginA.user.id, handle: "alice5", nowMs: baseMs + 100 }),
+    ).rejects.toThrow("injected handle rm fault");
+
+    // Retrying claimHandle(A, "alice5") MUST STILL release orphaned "alice4"!
+    const retryC5 = await engine.claimHandle({ userId: loginA.user.id, handle: "alice5", nowMs: baseMs + 110 });
+    expect(retryC5.claimed).toBe(true);
+    expect((await rawTable.get(["handle", "alice4"])).found).toBe(false);
+    expect((await rawTable.get(["handle", "alice5"])).found).toBe(true);
+  });
+
+  it("adversarially verifies revokeAllSessions vs new sessions, deleteUser + re-signup isolation, and pairing/OAuth edge cases", async () => {
+    const baseMs = Date.UTC(2026, 6, 11, 12, 0, 0);
+    const rawTable = createMemoryKeystone({ now: () => baseMs }).open(AUTH_TABLE);
+    const engine = createAuthEngine(rawTable, {
+      config: { pairingMaxPollAttempts: 3, otpCooldownMs: 1_000, oauthStateTtlMs: 60_000 },
+    });
+
+    // 1. Multiple sessions -> revokeAllSessions -> old tokens stay dead, NEW session works!
+    const o1 = await engine.startEmailChallenge({ email: "rev@example.com", nowMs: baseMs });
+    if (!o1.sent) throw new Error("expected o1");
+    const l1 = await engine.verifyEmailChallenge({ email: "rev@example.com", code: o1.code, nowMs: baseMs + 10 });
+    if (!l1.verified) throw new Error("expected l1");
+
+    const o2 = await engine.startEmailChallenge({ email: "rev@example.com", nowMs: baseMs + 2_000 });
+    if (!o2.sent) throw new Error("expected o2");
+    const l2 = await engine.verifyEmailChallenge({ email: "rev@example.com", code: o2.code, nowMs: baseMs + 2_100 });
+    if (!l2.verified) throw new Error("expected l2");
+
+    await engine.claimHandle({ userId: l1.user.id, handle: "rev-user", nowMs: baseMs + 2_200 });
+
+    const revAll = await engine.revokeAllSessions({ userId: l1.user.id, nowMs: baseMs + 3_000 });
+    expect(revAll.revokedCount).toBe(2);
+
+    // Issue a brand new session for the same user
+    const o3 = await engine.startEmailChallenge({ email: "rev@example.com", nowMs: baseMs + 4_000 });
+    if (!o3.sent) throw new Error("expected o3");
+    const l3 = await engine.verifyEmailChallenge({ email: "rev@example.com", code: o3.code, nowMs: baseMs + 4_100 });
+    if (!l3.verified) throw new Error("expected l3");
+    expect(l3.user.id).toBe(l1.user.id);
+
+    // Old sessions stay dead, new session works!
+    expect((await engine.verifySession({ token: l1.session.token, nowMs: baseMs + 4_200 })).valid).toBe(false);
+    expect((await engine.verifySession({ token: l2.session.token, nowMs: baseMs + 4_200 })).valid).toBe(false);
+    expect((await engine.verifySession({ token: l3.session.token, nowMs: baseMs + 4_200 })).valid).toBe(true);
+
+    // Approve a pairing before deleteUser to verify GDPR erasure wipes pairings too
+    const pairBeforeDelete = await engine.createPairing({ deviceName: "Old CLI", nowMs: baseMs + 4_300 });
+    const appBeforeDelete = await engine.approvePairing({
+      userCode: pairBeforeDelete.userCode,
+      userId: l1.user.id,
+      nowMs: baseMs + 4_400,
+    });
+    expect(appBeforeDelete.ok).toBe(true);
+
+    // 2. deleteUser followed by re-signup with the SAME email & handle MUST NOT leak old sessions or pairings!
+    const erased = await engine.deleteUser({ userId: l1.user.id });
+    expect(erased.deleted).toBe(true);
+
+    const o4 = await engine.startEmailChallenge({ email: "rev@example.com", nowMs: baseMs + 5_000 });
+    if (!o4.sent) throw new Error("expected o4");
+    const l4 = await engine.verifyEmailChallenge({ email: "rev@example.com", code: o4.code, nowMs: baseMs + 5_100 });
+    if (!l4.verified) throw new Error("expected l4");
+    expect(l4.isNewUser).toBe(true);
+    expect(l4.user.id).not.toBe(l1.user.id);
+
+    const reclaim = await engine.claimHandle({ userId: l4.user.id, handle: "rev-user", nowMs: baseMs + 5_200 });
+    expect(reclaim.claimed).toBe(true);
+
+    // All old tokens & old pairing stay dead forever!
+    expect((await engine.verifySession({ token: l1.session.token, nowMs: baseMs + 5_300 })).valid).toBe(false);
+    expect((await engine.verifySession({ token: l3.session.token, nowMs: baseMs + 5_300 })).valid).toBe(false);
+    expect((await engine.pollPairing({ deviceSecret: pairBeforeDelete.deviceSecret, nowMs: baseMs + 5_300 })).status).toBe("not_found");
+    expect((await engine.verifySession({ token: l4.session.token, nowMs: baseMs + 5_300 })).valid).toBe(true);
+
+    // 3. Device pairing edge cases: approve on expired/denied/redeemed, poll lockout, wrong secret
+    const pExp = await engine.createPairing({ deviceName: "Exp TV", nowMs: baseMs + 6_000 });
+    const appExp = await engine.approvePairing({
+      userCode: pExp.userCode,
+      userId: l4.user.id,
+      nowMs: pExp.expiresAt + 1,
+    });
+    expect(appExp.ok).toBe(false);
+    if (!appExp.ok) expect(appExp.reason).toBe("expired");
+
+    const pDen = await engine.createPairing({ deviceName: "Den TV", nowMs: baseMs + 6_100 });
+    const denyRes = await engine.approvePairing({
+      userCode: pDen.userCode,
+      userId: l4.user.id,
+      decision: "deny",
+      nowMs: baseMs + 6_200,
+    });
+    expect(denyRes.ok).toBe(true);
+    const approveDenied = await engine.approvePairing({
+      userCode: pDen.userCode,
+      userId: l4.user.id,
+      decision: "approve",
+      nowMs: baseMs + 6_300,
+    });
+    expect(approveDenied.ok).toBe(false);
+    if (!approveDenied.ok) expect(approveDenied.reason).toBe("already_decided");
+
+    // Pairing poll lockout after pairingMaxPollAttempts = 3
+    const pLock = await engine.createPairing({ deviceName: "Brute CLI", nowMs: baseMs + 6_400 });
+    const poll1 = await engine.pollPairing({ deviceSecret: pLock.deviceSecret, nowMs: baseMs + 6_500 });
+    expect(poll1.status).toBe("pending");
+    const poll2 = await engine.pollPairing({ deviceSecret: pLock.deviceSecret, nowMs: baseMs + 6_600 });
+    expect(poll2.status).toBe("pending");
+    const poll3 = await engine.pollPairing({ deviceSecret: pLock.deviceSecret, nowMs: baseMs + 6_700 });
+    expect(poll3.status).toBe("max_attempts");
+    const appAfterLock = await engine.approvePairing({
+      userCode: pLock.userCode,
+      userId: l4.user.id,
+      nowMs: baseMs + 6_800,
+    });
+    expect(appAfterLock.ok).toBe(false);
+    if (!appAfterLock.ok) expect(appAfterLock.reason).toBe("not_found");
+
+    // Wrong polling secret returns not_found
+    const wrongPoll = await engine.pollPairing({
+      deviceSecret: "wrong_secret_value_0123456789abcdef",
+      nowMs: baseMs + 6_900,
+    });
+    expect(wrongPoll.status).toBe("not_found");
+
+    // 4. OAuth PKCE: expired state, linking existing email user, and NO email-index hijacking!
+    const oauthExp = await engine.startOAuth({
+      provider: "cloudflare",
+      redirectUri: APP_CALLBACK,
+      nowMs: baseMs + 7_000,
+    });
+    const expRes = await engine.completeOAuth({
+      state: oauthExp.state,
+      codeVerifier: oauthExp.codeVerifier,
+      providerUser: { provider: "cloudflare", subject: "sub-exp", email: "rev@example.com" },
+      nowMs: oauthExp.expiresAt + 1,
+    });
+    expect(expRes.completed).toBe(false);
+    if (!expRes.completed) expect(expRes.reason).toBe("expired");
+
+    // Link OAuth provider to existing email user l4
+    const oauthLink = await engine.startOAuth({
+      provider: "cloudflare",
+      redirectUri: APP_CALLBACK,
+      nowMs: baseMs + 8_000,
+    });
+    const linked = await engine.completeOAuth({
+      state: oauthLink.state,
+      codeVerifier: oauthLink.codeVerifier,
+      providerUser: { provider: "cloudflare", subject: "sub-rev-linked", email: "rev@example.com", name: "Rev" },
+      nowMs: baseMs + 8_100,
+    });
+    expect(linked.completed).toBe(true);
+    if (!linked.completed) throw new Error("expected linked OAuth");
+    expect(linked.isNewUser).toBe(false);
+    expect(linked.user.id).toBe(l4.user.id);
+    expect(linked.user.providers).toEqual([{ provider: "cloudflare", subject: "sub-rev-linked" }]);
+
+    // Provider-only user (email: null) later sending another user's email MUST NOT hijack ["by_email", "rev@example.com"]!
+    const oauthNoEmail = await engine.startOAuth({
+      provider: "github",
+      redirectUri: APP_CALLBACK,
+      nowMs: baseMs + 8_200,
+    });
+    const noEmailUser = await engine.completeOAuth({
+      state: oauthNoEmail.state,
+      codeVerifier: oauthNoEmail.codeVerifier,
+      providerUser: { provider: "github", subject: "gh-anon-99", email: null },
+      nowMs: baseMs + 8_300,
+    });
+    expect(noEmailUser.completed).toBe(true);
+    if (!noEmailUser.completed) throw new Error("expected noEmailUser");
+    expect(noEmailUser.user.id).not.toBe(l4.user.id);
+
+    const oauthHijack = await engine.startOAuth({
+      provider: "github",
+      redirectUri: APP_CALLBACK,
+      nowMs: baseMs + 8_400,
+    });
+    const hijackAttempt = await engine.completeOAuth({
+      state: oauthHijack.state,
+      codeVerifier: oauthHijack.codeVerifier,
+      providerUser: { provider: "github", subject: "gh-anon-99", email: "rev@example.com" },
+      nowMs: baseMs + 8_500,
+    });
+    expect(hijackAttempt.completed).toBe(true);
+    if (!hijackAttempt.completed) throw new Error("expected hijackAttempt complete");
+    expect(hijackAttempt.user.email).toBeNull();
+    // Original owner l4 MUST still own ["by_email", "rev@example.com"]!
+    expect((await engine.getUser({ email: "rev@example.com" }))?.user.id).toBe(l4.user.id);
   });
 });

@@ -37,6 +37,9 @@ interface SpecState {
   readonly spoofed_email_header: boolean;
   readonly req_kind: RequestKind;
   readonly decision: HttpDecision;
+  readonly granted_count: number;
+  readonly denied_count: number;
+  readonly total_evaluations: number;
 }
 
 const keyPair = await generateKeyPair("RS256");
@@ -84,6 +87,9 @@ let state: SpecState = {
   spoofed_email_header: false,
   req_kind: "SafeRead",
   decision: "Pending",
+  granted_count: 0,
+  denied_count: 0,
+  total_evaluations: 0,
 };
 
 function resetState(): SpecState {
@@ -93,6 +99,9 @@ function resetState(): SpecState {
     spoofed_email_header: false,
     req_kind: "SafeRead",
     decision: "Pending",
+    granted_count: 0,
+    denied_count: 0,
+    total_evaluations: 0,
   };
   return state;
 }
@@ -224,7 +233,14 @@ async function handleAction(rawAction: string, args: readonly unknown[]): Promis
             break;
         }
       }
-      state = { ...state, decision: nextDecision };
+      const isGrant = nextDecision === "Granted";
+      state = {
+        ...state,
+        decision: nextDecision,
+        granted_count: isGrant ? state.granted_count + 1 : state.granted_count,
+        denied_count: isGrant ? state.denied_count : state.denied_count + 1,
+        total_evaluations: state.total_evaluations + 1,
+      };
       return state;
     }
     case "stutter":

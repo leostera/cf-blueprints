@@ -73,7 +73,13 @@ export async function handleOperatorHttpRequest(
   try {
     if (path === "/admin/api/stats" && request.method === "GET") {
       const nowParam = url.searchParams.get("nowMs");
-      const nowMs = nowParam === null ? undefined : parseTimestampMs(Number(nowParam));
+      let nowMs: number | undefined;
+      if (nowParam !== null) {
+        if (nowParam.trim().length === 0) {
+          throw new RangeError("nowMs must be a non-negative finite epoch millisecond timestamp");
+        }
+        nowMs = parseTimestampMs(Number(nowParam));
+      }
       return jsonOk(await auth.getStats(nowMs));
     }
 

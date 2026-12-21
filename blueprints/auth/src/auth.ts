@@ -5,8 +5,10 @@
  * - `["user", userId]`                      -> AuthUserRecord
  * - `["by_email", email]`                   -> `{ userId }`
  * - `["handle", handle]`                    -> `{ userId, claimedAt }` (CAS-unique)
+ * - `["user_handles", userId, handle]`      -> `{ handle }`
  * - `["by_provider", provider, subject]`    -> `{ userId }`
  * - `["otp", email]`                        -> `{ email, codeHash, createdAt, lastSentAt, expiresAt, attempts }`
+ * - `["otp_cooldown", email]`               -> `{ lastSentAt, expiresAt }`
  * - `["session", tokenHash]`                -> `{ tokenHash, userId, createdAt, expiresAt, revokedAt, deviceName }`
  * - `["user_sessions", userId, tokenHash]`  -> `{ tokenHash, createdAt, expiresAt }`
  * - `["oauth_state", stateHash]`            -> `{ stateHash, provider, redirectUri, codeChallenge, createdAt, expiresAt }`
@@ -96,6 +98,11 @@ interface StoredOtpRecord {
   readonly attempts: number;
 }
 
+interface StoredOtpCooldownRecord {
+  readonly lastSentAt: number;
+  readonly expiresAt: number;
+}
+
 interface StoredSessionRecord {
   readonly tokenHash: string;
   readonly userId: string;
@@ -138,12 +145,20 @@ function handleKey(handle: string): TupleKey {
   return ["handle", handle];
 }
 
+function userHandleKey(userId: string, handle: string): TupleKey {
+  return ["user_handles", userId, handle];
+}
+
 function providerIndexKey(provider: string, subject: string): TupleKey {
   return ["by_provider", provider, subject];
 }
 
 function otpKey(email: string): TupleKey {
   return ["otp", email];
+}
+
+function otpCooldownKey(email: string): TupleKey {
+  return ["otp_cooldown", email];
 }
 
 function sessionKey(tokenHash: string): TupleKey {
@@ -255,6 +270,16 @@ function decodeOtp(value: JsonValue | undefined): StoredOtpRecord | null {
     return null;
   }
   return { email, codeHash, createdAt, lastSentAt, expiresAt, attempts };
+}
+
+function decodeOtpCooldown(value: JsonValue | undefined): StoredOtpCooldownRecord | null {
+  if (!isJsonObject(value)) return null;
+  const lastSentAt = value["lastSentAt"];
+  const expiresAt = value["expiresAt"];
+  if (typeof lastSentAt !== "number" || typeof expiresAt !== "number") {
+    return null;
+  }
+  return { lastSentAt, expiresAt };
 }
 
 function encodeSession(record: StoredSessionRecord): JsonValue {
@@ -412,7 +437,44 @@ export function createAuthEngine(
     if (!idx.found) return null;
     const userId = decodeUserIdRef(idx.value);
     if (userId === null) return null;
-    return readUserById(userId);
+    const user = await readUserById(userId);
+    if (user === null || user.handle !== handle) return null;
+    return user;
+  }
+
+  async function releaseOwnedHandles(
+    userId: string,
+    keepHandle: string | null,
+    candidates: Iterable<string>,
+  ): Promise<void> {
+    const unique = new Set<string>();
+    for (const h of candidates) {
+      if (h !== keepHandle) unique.add(h);
+    }
+    if (unique.size === 0) return;
+
+    const checks = await Promise.all(
+      [...unique].map(async (h) => ({
+        handle: h,
+        idx: await table.get(handleKey(h)),
+      })),
+    );
+
+    const handleDeletes: Promise<unknown>[] = [];
+    for (const item of checks) {
+      if (item.idx.found && decodeUserIdRef(item.idx.value) === userId) {
+        handleDeletes.push(
+          table.rm(
+            handleKey(item.handle),
+            item.idx.version !== undefined ? { expectedVersion: item.idx.version } : undefined,
+          ),
+        );
+      }
+    }
+    if (handleDeletes.length > 0) {
+      await Promise.all(handleDeletes);
+    }
+    await Promise.all([...unique].map((h) => table.rm(userHandleKey(userId, h))));
   }
 
   async function issueSession(
@@ -431,14 +493,23 @@ export function createAuthEngine(
       revokedAt: null,
       deviceName,
     };
-    await Promise.all([
-      table.put(sessionKey(tokenHash), encodeSession(stored)),
-      table.put(userSessionKey(userId, tokenHash), {
-        tokenHash,
-        createdAt: nowMs,
-        expiresAt,
-      }),
-    ]);
+    // Index under user_sessions FIRST so a mid-write fault can never create an
+    // un-revocable ghost session that revokeAllSessions / deleteUser cannot find.
+    await table.put(userSessionKey(userId, tokenHash), {
+      tokenHash,
+      createdAt: nowMs,
+      expiresAt,
+    });
+    try {
+      await table.put(sessionKey(tokenHash), encodeSession(stored));
+    } catch (error) {
+      try {
+        await table.rm(userSessionKey(userId, tokenHash));
+      } catch {
+        // Best-effort cleanup; revokeAllSessions and deleteUser will also clean up user_sessions.
+      }
+      throw error;
+    }
     return {
       token,
       tokenHash,
@@ -509,14 +580,15 @@ export function createAuthEngine(
     secretHash: string,
     userId: string | null,
   ): Promise<void> {
-    const deletes: Promise<unknown>[] = [
-      table.rm(pairingKey(codeHash)),
-      table.rm(pairingBySecretKey(secretHash)),
-    ];
+    // Strictly ordered deletion:
+    // 1. Delete primary pairing record FIRST so pairing_by_secret remains reachable on retry.
+    // 2. Delete pairing_by_secret SECOND (if this fails, pollPairing's dangling-index path cleans it).
+    // 3. Delete user_pairings LAST so deleteUser retains visibility until primary secrets are gone.
+    await table.rm(pairingKey(codeHash));
+    await table.rm(pairingBySecretKey(secretHash));
     if (userId !== null) {
-      deletes.push(table.rm(userPairingKey(userId, codeHash)));
+      await table.rm(userPairingKey(userId, codeHash));
     }
-    await Promise.all(deletes);
   }
 
   return {
@@ -524,7 +596,10 @@ export function createAuthEngine(
       const email = parseNormalizedEmail(input.email);
       const nowMs = parseTimestampMs(input.nowMs);
 
-      const existingRes = await table.get(otpKey(email));
+      const [existingRes, cooldownRes] = await Promise.all([
+        table.get(otpKey(email)),
+        table.get(otpCooldownKey(email)),
+      ]);
       if (existingRes.found) {
         const existing = decodeOtp(existingRes.value);
         if (existing !== null && existing.expiresAt > nowMs) {
@@ -540,6 +615,25 @@ export function createAuthEngine(
               email,
               retryAfterMs,
               expiresAt: existing.expiresAt,
+            };
+          }
+        }
+      }
+      if (cooldownRes.found) {
+        const cooldown = decodeOtpCooldown(cooldownRes.value);
+        if (cooldown !== null) {
+          const elapsed = nowMs - cooldown.lastSentAt;
+          if (elapsed < config.otpCooldownMs) {
+            const retryAfterMs = Math.max(
+              1,
+              Math.min(config.otpCooldownMs, config.otpCooldownMs - elapsed),
+            );
+            return {
+              sent: false,
+              reason: "cooldown",
+              email,
+              retryAfterMs,
+              expiresAt: cooldown.expiresAt,
             };
           }
         }
@@ -577,76 +671,102 @@ export function createAuthEngine(
       const deviceName = parseDeviceName(input.deviceName);
       const nowMs = parseTimestampMs(input.nowMs);
 
-      const existingRes = await table.get(otpKey(email));
-      if (!existingRes.found) {
-        return { verified: false, reason: "not_found" };
-      }
-      const challenge = decodeOtp(existingRes.value);
-      if (challenge === null) {
-        await table.rm(otpKey(email));
-        return { verified: false, reason: "not_found" };
-      }
-
-      if (nowMs >= challenge.expiresAt) {
-        await table.rm(otpKey(email));
-        return { verified: false, reason: "expired" };
-      }
-
-      if (challenge.attempts >= config.otpMaxAttempts) {
-        await table.rm(otpKey(email));
-        return { verified: false, reason: "max_attempts", attemptsRemaining: 0 };
-      }
-
       const candidateHash = await hashOtpCode(email, trimmedCode);
-      const matches = constantTimeEqual(candidateHash, challenge.codeHash);
 
-      if (!matches) {
-        const nextAttempts = challenge.attempts + 1;
-        if (nextAttempts >= config.otpMaxAttempts) {
-          await table.rm(otpKey(email));
+      for (let casAttempt = 0; casAttempt < 3; casAttempt += 1) {
+        // semguard: -typescript/no-await-in-loop -- bounded CAS retry (max 3) on concurrent OTP verification
+        const existingRes = await table.get(otpKey(email));
+        if (!existingRes.found) {
+          return { verified: false, reason: "not_found" };
+        }
+        const versionOpt =
+          existingRes.version !== undefined ? { expectedVersion: existingRes.version } : undefined;
+        const challenge = decodeOtp(existingRes.value);
+        if (challenge === null) {
+          // semguard: -typescript/no-await-in-loop -- returns immediately after corrupt-row cleanup
+          await table.rm(otpKey(email), versionOpt);
+          return { verified: false, reason: "not_found" };
+        }
+
+        if (nowMs >= challenge.expiresAt) {
+          // semguard: -typescript/no-await-in-loop -- returns immediately after version-checked expiry cleanup
+          await table.rm(otpKey(email), versionOpt);
+          return { verified: false, reason: "expired" };
+        }
+
+        if (challenge.attempts >= config.otpMaxAttempts) {
+          // semguard: -typescript/no-await-in-loop -- persists cooldown before lockout deletion and returns
+          await table.put(otpCooldownKey(email), {
+            lastSentAt: challenge.lastSentAt,
+            expiresAt: challenge.expiresAt,
+          });
+          // semguard: -typescript/no-await-in-loop -- returns immediately after version-checked lockout deletion
+          await table.rm(otpKey(email), versionOpt);
           return { verified: false, reason: "max_attempts", attemptsRemaining: 0 };
         }
-        const updated: StoredOtpRecord = {
-          ...challenge,
-          attempts: nextAttempts,
-        };
-        await table.put(
+
+        const matches = constantTimeEqual(candidateHash, challenge.codeHash);
+
+        if (!matches) {
+          const nextAttempts = challenge.attempts + 1;
+          if (nextAttempts >= config.otpMaxAttempts) {
+            // Preserve cooldown across lockout so attackers cannot bypass resend cooldown
+            // by intentionally exhausting MAX_ATTEMPTS.
+            // semguard: -typescript/no-await-in-loop -- persists cooldown before lockout deletion and returns
+            await table.put(otpCooldownKey(email), {
+              lastSentAt: challenge.lastSentAt,
+              expiresAt: challenge.expiresAt,
+            });
+            // semguard: -typescript/no-await-in-loop -- returns immediately after version-checked lockout deletion
+            await table.rm(otpKey(email), versionOpt);
+            return { verified: false, reason: "max_attempts", attemptsRemaining: 0 };
+          }
+          const updated: StoredOtpRecord = {
+            ...challenge,
+            attempts: nextAttempts,
+          };
+          // semguard: -typescript/no-await-in-loop -- version-checked attempt increment; retries only on CAS conflict
+          const putRes = await table.put(otpKey(email), encodeOtp(updated), versionOpt);
+          if (!putRes.swapped) {
+            continue;
+          }
+          return {
+            verified: false,
+            reason: "invalid_code",
+            attemptsRemaining: config.otpMaxAttempts - nextAttempts,
+          };
+        }
+
+        // Pre-read user before consuming the single-use OTP so transient read faults
+        // never leave the OTP deleted while failing to complete sign-in.
+        // semguard: -typescript/no-await-in-loop -- returns immediately after single-use consumption
+        const preloadedUser = await readUserByEmail(email);
+
+        // Single-use atomic consumption via CAS version check.
+        // semguard: -typescript/no-await-in-loop -- returns immediately after single-use consumption
+        const consumed = await table.rm(
           otpKey(email),
-          encodeOtp(updated),
           existingRes.version !== undefined
             ? { expectedVersion: existingRes.version }
-            : undefined,
+            : { ifExists: true },
         );
+        if (!consumed.deleted) {
+          return { verified: false, reason: "not_found" };
+        }
+
+        // semguard: -typescript/no-await-in-loop -- returns immediately after user upsert
+        const { user, isNewUser } = await upsertUserByEmail(email, nowMs, preloadedUser);
+        // semguard: -typescript/no-await-in-loop -- returns immediately after session issuance
+        const session = await issueSession(user.id, nowMs, deviceName);
         return {
-          verified: false,
-          reason: "invalid_code",
-          attemptsRemaining: config.otpMaxAttempts - nextAttempts,
+          verified: true,
+          user,
+          isNewUser,
+          session,
         };
       }
 
-      // Pre-read user before consuming the single-use OTP so transient read faults
-      // never leave the OTP deleted while failing to complete sign-in.
-      const preloadedUser = await readUserByEmail(email);
-
-      // Single-use atomic consumption via CAS version check.
-      const consumed = await table.rm(
-        otpKey(email),
-        existingRes.version !== undefined
-          ? { expectedVersion: existingRes.version }
-          : { ifExists: true },
-      );
-      if (!consumed.deleted) {
-        return { verified: false, reason: "not_found" };
-      }
-
-      const { user, isNewUser } = await upsertUserByEmail(email, nowMs, preloadedUser);
-      const session = await issueSession(user.id, nowMs, deviceName);
-      return {
-        verified: true,
-        user,
-        isNewUser,
-        session,
-      };
+      return { verified: false, reason: "invalid_code", attemptsRemaining: 0 };
     },
 
     async claimHandle(input: ClaimHandleInput): Promise<ClaimHandleResult> {
@@ -654,23 +774,39 @@ export function createAuthEngine(
       const handle = parseHandle(input.handle);
       const nowMs = parseTimestampMs(input.nowMs);
 
-      const user = await readUserById(userId);
+      const [userRes, handlesPage] = await Promise.all([
+        table.get(userKey(userId)),
+        table.scan(["user_handles", userId], { limit: 100 }),
+      ]);
+      const user = userRes.found ? decodeUser(userRes.value) : null;
       if (user === null) {
         return { claimed: false, reason: "user_not_found" };
       }
+
+      const trackedHandles: string[] = [];
+      for (const entry of handlesPage.entries) {
+        if (isJsonObject(entry.value) && typeof entry.value["handle"] === "string") {
+          trackedHandles.push(entry.value["handle"]);
+        }
+      }
+
       if (user.handle === handle) {
+        await table.put(userHandleKey(userId, handle), { handle });
+        await table.put(handleKey(handle), { userId, claimedAt: nowMs }, { ifAbsent: true });
+        await releaseOwnedHandles(userId, handle, trackedHandles);
         return { claimed: true, user };
       }
 
       const previousHandle = user.handle;
-      // Pre-read old handle ownership before mutating so transient read faults never
-      // leave an orphaned previous handle index.
-      const oldHandleOwned =
-        previousHandle !== null && previousHandle !== handle
-          ? await table
-              .get(handleKey(previousHandle))
-              .then((idx) => idx.found && decodeUserIdRef(idx.value) === userId)
-          : false;
+      // Record handle ownership intents under user_handles FIRST so mid-write faults
+      // between reserving the new handle and committing the user record never leak handles.
+      const intentWrites: Promise<unknown>[] = [
+        table.put(userHandleKey(userId, handle), { handle }),
+      ];
+      if (previousHandle !== null) {
+        intentWrites.push(table.put(userHandleKey(userId, previousHandle), { handle: previousHandle }));
+      }
+      await Promise.all(intentWrites);
 
       const reserve = await table.put(
         handleKey(handle),
@@ -680,6 +816,11 @@ export function createAuthEngine(
       if (!reserve.swapped) {
         const currentOwner = decodeUserIdRef(reserve.previous);
         if (currentOwner !== userId) {
+          try {
+            await table.rm(userHandleKey(userId, handle));
+          } catch {
+            // Safe: releaseOwnedHandles checks handle ownership before deleting ["handle", h].
+          }
           return { claimed: false, reason: "handle_taken" };
         }
       }
@@ -689,11 +830,26 @@ export function createAuthEngine(
         handle,
         updatedAt: nowMs,
       };
-      const writes: Promise<unknown>[] = [table.put(userKey(userId), encodeUser(updatedUser))];
-      if (oldHandleOwned && previousHandle !== null) {
-        writes.push(table.rm(handleKey(previousHandle)));
+      const putUser = await table.put(
+        userKey(userId),
+        encodeUser(updatedUser),
+        userRes.version !== undefined ? { expectedVersion: userRes.version } : undefined,
+      );
+      if (!putUser.swapped) {
+        await releaseOwnedHandles(userId, previousHandle, [handle]);
+        const latest = await readUserById(userId);
+        if (latest === null) {
+          return { claimed: false, reason: "user_not_found" };
+        }
+        if (latest.handle === handle) {
+          return { claimed: true, user: latest };
+        }
+        return { claimed: false, reason: "handle_taken" };
       }
-      await Promise.all(writes);
+
+      const oldCandidates =
+        previousHandle !== null ? [...trackedHandles, previousHandle] : trackedHandles;
+      await releaseOwnedHandles(userId, handle, oldCandidates);
 
       return { claimed: true, user: updatedUser };
     },
@@ -747,14 +903,16 @@ export function createAuthEngine(
       if (!stateRes.found) {
         return { completed: false, reason: "invalid_state" };
       }
+      const stateVersionOpt =
+        stateRes.version !== undefined ? { expectedVersion: stateRes.version } : undefined;
       const storedState = decodeOAuthState(stateRes.value);
       if (storedState === null) {
-        await table.rm(oauthStateKey(stateHash));
+        await table.rm(oauthStateKey(stateHash), stateVersionOpt);
         return { completed: false, reason: "invalid_state" };
       }
 
       if (nowMs >= storedState.expiresAt) {
-        await table.rm(oauthStateKey(stateHash));
+        await table.rm(oauthStateKey(stateHash), stateVersionOpt);
         return { completed: false, reason: "expired" };
       }
 
@@ -801,6 +959,18 @@ export function createAuthEngine(
       }
 
       if (user !== null) {
+        let nextEmail = user.email;
+        if (user.email === null && normalizedEmail !== null) {
+          // CAS-reserve email index so linking never hijacks another user's email.
+          const emailReserve = await table.put(
+            emailIndexKey(normalizedEmail),
+            { userId: user.id },
+            { ifAbsent: true },
+          );
+          if (emailReserve.swapped || decodeUserIdRef(emailReserve.previous) === user.id) {
+            nextEmail = normalizedEmail;
+          }
+        }
         const alreadyLinked = user.providers.some(
           (p) => p.provider === provider && p.subject === subject,
         );
@@ -809,42 +979,89 @@ export function createAuthEngine(
           : [...user.providers, { provider, subject }];
         const updated: AuthUserRecord = {
           ...user,
-          email: user.email ?? normalizedEmail,
+          email: nextEmail,
           name: user.name ?? displayName,
           providers: nextProviders,
           updatedAt: nowMs,
         };
-        const writes: Promise<unknown>[] = [
-          table.put(userKey(updated.id), encodeUser(updated)),
-          table.put(providerIndexKey(provider, subject), { userId: updated.id }),
-        ];
-        if (updated.email !== null && user.email === null) {
-          writes.push(table.put(emailIndexKey(updated.email), { userId: updated.id }));
-        }
-        await Promise.all(writes);
+        // Persist user.providers FIRST so deleteUser can always clean up by_provider on faults.
+        await table.put(userKey(updated.id), encodeUser(updated));
+        await table.put(providerIndexKey(provider, subject), { userId: updated.id });
         user = updated;
+      } else if (normalizedEmail !== null) {
+        const candidateId = nextUserId();
+        const emailReserve = await table.put(
+          emailIndexKey(normalizedEmail),
+          { userId: candidateId },
+          { ifAbsent: true },
+        );
+        if (!emailReserve.swapped) {
+          const ownerId = decodeUserIdRef(emailReserve.previous);
+          if (ownerId !== null) {
+            const owner = await readUserById(ownerId);
+            if (owner !== null) {
+              const alreadyLinked = owner.providers.some(
+                (p) => p.provider === provider && p.subject === subject,
+              );
+              const nextProviders: readonly AuthProviderLink[] = alreadyLinked
+                ? owner.providers
+                : [...owner.providers, { provider, subject }];
+              const updated: AuthUserRecord = {
+                ...owner,
+                name: owner.name ?? displayName,
+                providers: nextProviders,
+                updatedAt: nowMs,
+              };
+              await table.put(userKey(updated.id), encodeUser(updated));
+              await table.put(providerIndexKey(provider, subject), { userId: updated.id });
+              user = updated;
+            } else {
+              // Repair dangling email index pointing to an incomplete/erased user record.
+              isNewUser = true;
+              const repaired: AuthUserRecord = {
+                id: ownerId,
+                email: normalizedEmail,
+                handle: null,
+                name: displayName,
+                providers: [{ provider, subject }],
+                createdAt: nowMs,
+                updatedAt: nowMs,
+              };
+              await table.put(userKey(ownerId), encodeUser(repaired));
+              await table.put(providerIndexKey(provider, subject), { userId: ownerId });
+              user = repaired;
+            }
+          }
+        }
+        if (user === null) {
+          isNewUser = true;
+          const created: AuthUserRecord = {
+            id: candidateId,
+            email: normalizedEmail,
+            handle: null,
+            name: displayName,
+            providers: [{ provider, subject }],
+            createdAt: nowMs,
+            updatedAt: nowMs,
+          };
+          await table.put(userKey(candidateId), encodeUser(created));
+          await table.put(providerIndexKey(provider, subject), { userId: candidateId });
+          user = created;
+        }
       } else {
         isNewUser = true;
         const userId = nextUserId();
         const created: AuthUserRecord = {
           id: userId,
-          email: normalizedEmail,
+          email: null,
           handle: null,
           name: displayName,
           providers: [{ provider, subject }],
           createdAt: nowMs,
           updatedAt: nowMs,
         };
-        const writes: Promise<unknown>[] = [
-          table.put(userKey(userId), encodeUser(created)),
-          table.put(providerIndexKey(provider, subject), { userId }),
-        ];
-        if (normalizedEmail !== null) {
-          writes.push(
-            table.put(emailIndexKey(normalizedEmail), { userId }, { ifAbsent: true }),
-          );
-        }
-        await Promise.all(writes);
+        await table.put(userKey(userId), encodeUser(created));
+        await table.put(providerIndexKey(provider, subject), { userId });
         user = created;
       }
 
@@ -916,11 +1133,13 @@ export function createAuthEngine(
         ...session,
         revokedAt: session.revokedAt ?? nowMs,
       };
+      // Persist revoked session + revoked index BEFORE removing user_sessions so a
+      // mid-write fault can never leave an active session invisible to revokeAllSessions/deleteUser.
       await Promise.all([
         table.put(sessionKey(tokenHash), encodeSession(revokedRecord)),
-        table.rm(userSessionKey(session.userId, tokenHash)),
         table.put(userRevokedSessionKey(session.userId, tokenHash), { tokenHash }),
       ]);
+      await table.rm(userSessionKey(session.userId, tokenHash));
       return { revoked: !alreadyRevoked };
     },
 
@@ -944,28 +1163,36 @@ export function createAuthEngine(
       );
 
       let revokedCount = 0;
-      const writes: Promise<unknown>[] = [];
+      const revokeWrites: Promise<unknown>[] = [];
+      const indexKeysToDelete: TupleKey[] = [];
       for (const item of records) {
-        writes.push(table.rm(userSessionKey(userId, item.tokenHash)));
+        indexKeysToDelete.push(userSessionKey(userId, item.tokenHash));
         if (!item.res.found) continue;
         const decoded = decodeSession(item.res.value);
         if (decoded === null) continue;
         if (decoded.revokedAt === null) {
           revokedCount += 1;
-          writes.push(
+          revokeWrites.push(
             table.put(
               sessionKey(item.tokenHash),
               encodeSession({ ...decoded, revokedAt: nowMs }),
             ),
           );
-          writes.push(
+          revokeWrites.push(
             table.put(userRevokedSessionKey(userId, item.tokenHash), {
               tokenHash: item.tokenHash,
             }),
           );
         }
       }
-      await Promise.all(writes);
+      // Phase 1: durably mark every session revoked BEFORE removing user_sessions entries.
+      if (revokeWrites.length > 0) {
+        await Promise.all(revokeWrites);
+      }
+      // Phase 2: remove user_sessions entries ONLY after Phase 1 succeeds.
+      if (indexKeysToDelete.length > 0) {
+        await Promise.all(indexKeysToDelete.map((key) => table.rm(key)));
+      }
 
       return { userId, revokedCount };
     },
@@ -1000,8 +1227,18 @@ export function createAuthEngine(
         if (!reserved.swapped) {
           continue;
         }
-        // semguard: -typescript/no-await-in-loop -- returns immediately after secondary index write
-        await table.put(pairingBySecretKey(secretHash), { codeHash });
+        try {
+          // semguard: -typescript/no-await-in-loop -- returns immediately after secondary index write
+          await table.put(pairingBySecretKey(secretHash), { codeHash });
+        } catch (error) {
+          try {
+            // semguard: -typescript/no-await-in-loop -- best-effort rollback on secondary index write failure
+            await table.rm(pairingKey(codeHash));
+          } catch {
+            // Ignore rollback error; pairing expires naturally via TTL.
+          }
+          throw error;
+        }
         return {
           userCode,
           deviceSecret,
@@ -1041,6 +1278,10 @@ export function createAuthEngine(
         await cleanupPairingKeys(record.codeHash, record.secretHash, record.userId);
         return { ok: false, reason: "expired" };
       }
+      if (record.attempts >= config.pairingMaxPollAttempts) {
+        await cleanupPairingKeys(record.codeHash, record.secretHash, record.userId);
+        return { ok: false, reason: "expired" };
+      }
       if (record.status !== "pending") {
         return { ok: false, reason: "already_decided" };
       }
@@ -1052,6 +1293,9 @@ export function createAuthEngine(
         userId,
         decidedAt: nowMs,
       };
+      // Write user_pairings ownership index FIRST so deleteUser can always locate and erase
+      // this pairing even if a fault occurs right after pairingKey is updated.
+      await table.put(userPairingKey(userId, codeHash), { codeHash });
       const swapped = await table.put(
         pairingKey(codeHash),
         encodePairing(updated),
@@ -1060,10 +1304,14 @@ export function createAuthEngine(
           : undefined,
       );
       if (!swapped.swapped) {
+        try {
+          await table.rm(userPairingKey(userId, codeHash));
+        } catch {
+          // Safe: deleteUser checks decoded.userId === userId before deleting pairingKey.
+        }
         return { ok: false, reason: "already_decided" };
       }
 
-      await table.put(userPairingKey(userId, codeHash), { codeHash });
       return {
         ok: true,
         status: nextStatus,
@@ -1083,88 +1331,110 @@ export function createAuthEngine(
       }
       const codeHash = idx.value["codeHash"];
 
-      const pairingRes = await table.get(pairingKey(codeHash));
-      if (!pairingRes.found) {
-        await table.rm(pairingBySecretKey(secretHash));
-        return { status: "not_found" };
-      }
-      const record = decodePairing(pairingRes.value);
-      if (record === null) {
-        await cleanupPairingKeys(codeHash, secretHash, null);
-        return { status: "not_found" };
-      }
+      for (let casAttempt = 0; casAttempt < 3; casAttempt += 1) {
+        // semguard: -typescript/no-await-in-loop -- bounded CAS retry (max 3) on concurrent pairing poll/approval
+        const pairingRes = await table.get(pairingKey(codeHash));
+        if (!pairingRes.found) {
+          // semguard: -typescript/no-await-in-loop -- returns immediately after dangling index cleanup
+          await table.rm(pairingBySecretKey(secretHash));
+          return { status: "not_found" };
+        }
+        const record = decodePairing(pairingRes.value);
+        if (record === null) {
+          // semguard: -typescript/no-await-in-loop -- returns immediately after corrupt record cleanup
+          await cleanupPairingKeys(codeHash, secretHash, null);
+          return { status: "not_found" };
+        }
 
-      if (nowMs >= record.expiresAt) {
-        await cleanupPairingKeys(record.codeHash, record.secretHash, record.userId);
-        return { status: "expired" };
-      }
+        if (nowMs >= record.expiresAt) {
+          // semguard: -typescript/no-await-in-loop -- returns immediately after expiry cleanup
+          await cleanupPairingKeys(record.codeHash, record.secretHash, record.userId);
+          return { status: "expired" };
+        }
 
-      if (record.status === "redeemed") {
-        await cleanupPairingKeys(record.codeHash, record.secretHash, record.userId);
-        return { status: "expired" };
-      }
+        if (record.status === "redeemed") {
+          // semguard: -typescript/no-await-in-loop -- returns immediately after redeemed cleanup
+          await cleanupPairingKeys(record.codeHash, record.secretHash, record.userId);
+          return { status: "expired" };
+        }
 
-      if (record.status === "denied") {
-        await cleanupPairingKeys(record.codeHash, record.secretHash, record.userId);
-        return { status: "denied" };
-      }
+        if (record.status === "denied") {
+          // semguard: -typescript/no-await-in-loop -- returns immediately after denied cleanup
+          await cleanupPairingKeys(record.codeHash, record.secretHash, record.userId);
+          return { status: "denied" };
+        }
 
-      if (record.attempts >= config.pairingMaxPollAttempts) {
-        await cleanupPairingKeys(record.codeHash, record.secretHash, record.userId);
-        return { status: "max_attempts" };
-      }
-
-      if (record.status === "pending") {
-        const nextAttempts = record.attempts + 1;
-        if (nextAttempts >= config.pairingMaxPollAttempts) {
+        if (record.attempts >= config.pairingMaxPollAttempts) {
+          // semguard: -typescript/no-await-in-loop -- returns immediately after lockout cleanup
           await cleanupPairingKeys(record.codeHash, record.secretHash, record.userId);
           return { status: "max_attempts" };
         }
-        await table.put(
+
+        if (record.status === "pending") {
+          const nextAttempts = record.attempts + 1;
+          if (nextAttempts >= config.pairingMaxPollAttempts) {
+            // semguard: -typescript/no-await-in-loop -- returns immediately after lockout cleanup
+            await cleanupPairingKeys(record.codeHash, record.secretHash, record.userId);
+            return { status: "max_attempts" };
+          }
+          // semguard: -typescript/no-await-in-loop -- version-checked attempt increment; retries only on CAS conflict
+          const updated = await table.put(
+            pairingKey(codeHash),
+            encodePairing({ ...record, attempts: nextAttempts }),
+            pairingRes.version !== undefined
+              ? { expectedVersion: pairingRes.version }
+              : undefined,
+          );
+          if (!updated.swapped) {
+            continue;
+          }
+          return {
+            status: "pending",
+            attemptsRemaining: config.pairingMaxPollAttempts - nextAttempts,
+            expiresAt: record.expiresAt,
+          };
+        }
+
+        // status === "approved": pre-read user BEFORE transitioning to "redeemed" so
+        // transient read faults never consume an approved pairing without issuing a session.
+        if (record.userId === null) {
+          // semguard: -typescript/no-await-in-loop -- returns immediately after cleanup
+          await cleanupPairingKeys(record.codeHash, record.secretHash, null);
+          return { status: "denied" };
+        }
+
+        // semguard: -typescript/no-await-in-loop -- returns immediately after approval verification
+        const user = await readUserById(record.userId);
+        if (user === null) {
+          // semguard: -typescript/no-await-in-loop -- returns immediately after deleted-user cleanup
+          await cleanupPairingKeys(record.codeHash, record.secretHash, record.userId);
+          return { status: "denied" };
+        }
+
+        // semguard: -typescript/no-await-in-loop -- single-use CAS transition approved -> redeemed
+        const redeemed = await table.put(
           pairingKey(codeHash),
-          encodePairing({ ...record, attempts: nextAttempts }),
+          encodePairing({ ...record, status: "redeemed" }),
           pairingRes.version !== undefined
             ? { expectedVersion: pairingRes.version }
             : undefined,
         );
+        if (!redeemed.swapped) {
+          return { status: "expired" };
+        }
+
+        // semguard: -typescript/no-await-in-loop -- returns immediately after cleanup and session issue
+        await cleanupPairingKeys(record.codeHash, record.secretHash, record.userId);
+        // semguard: -typescript/no-await-in-loop -- returns immediately after session issuance
+        const session = await issueSession(user.id, nowMs, record.deviceName);
         return {
-          status: "pending",
-          attemptsRemaining: config.pairingMaxPollAttempts - nextAttempts,
-          expiresAt: record.expiresAt,
+          status: "approved",
+          user,
+          session,
         };
       }
 
-      // status === "approved": pre-read user BEFORE transitioning to "redeemed" so
-      // transient read faults never consume an approved pairing without issuing a session.
-      if (record.userId === null) {
-        await cleanupPairingKeys(record.codeHash, record.secretHash, null);
-        return { status: "denied" };
-      }
-
-      const user = await readUserById(record.userId);
-      if (user === null) {
-        await cleanupPairingKeys(record.codeHash, record.secretHash, record.userId);
-        return { status: "denied" };
-      }
-
-      const redeemed = await table.put(
-        pairingKey(codeHash),
-        encodePairing({ ...record, status: "redeemed" }),
-        pairingRes.version !== undefined
-          ? { expectedVersion: pairingRes.version }
-          : undefined,
-      );
-      if (!redeemed.swapped) {
-        return { status: "expired" };
-      }
-
-      await cleanupPairingKeys(record.codeHash, record.secretHash, record.userId);
-      const session = await issueSession(user.id, nowMs, record.deviceName);
-      return {
-        status: "approved",
-        user,
-        session,
-      };
+      return { status: "expired" };
     },
 
     async deleteUser(input: DeleteUserInput): Promise<DeleteUserResult> {
@@ -1176,13 +1446,13 @@ export function createAuthEngine(
 
       // Perform ALL reads before issuing ANY deletes so a transient read fault never
       // deletes ["user", userId] prematurely and orphans sessions/pairings/handles on retry.
-      const [sessionPage, revokedSessionPage, pairingPage, emailIdx, hIdx, providerChecks] =
+      const [sessionPage, revokedSessionPage, pairingPage, handlesPage, emailIdx, providerChecks] =
         await Promise.all([
           table.scan(["user_sessions", userId], { limit: 1000 }),
           table.scan(["user_revoked_sessions", userId], { limit: 1000 }),
           table.scan(["user_pairings", userId], { limit: 1000 }),
+          table.scan(["user_handles", userId], { limit: 100 }),
           user.email !== null ? table.get(emailIndexKey(user.email)) : Promise.resolve(null),
-          user.handle !== null ? table.get(handleKey(user.handle)) : Promise.resolve(null),
           Promise.all(
             user.providers.map(async (link) => ({
               link,
@@ -1191,40 +1461,64 @@ export function createAuthEngine(
           ),
         ]);
 
-      const pairingReads = await Promise.all(
-        pairingPage.entries
-          .filter(
-            (
-              entry,
-            ): entry is { readonly key: TupleKey; readonly value: { readonly [k: string]: JsonValue } } =>
-              isJsonObject(entry.value) && typeof entry.value["codeHash"] === "string",
-          )
-          .map(async (entry) => {
-            const codeHash = String(entry.value["codeHash"]);
-            return { codeHash, res: await table.get(pairingKey(codeHash)) };
-          }),
-      );
+      const handleCandidates = new Set<string>();
+      if (user.handle !== null) handleCandidates.add(user.handle);
+      for (const entry of handlesPage.entries) {
+        if (isJsonObject(entry.value) && typeof entry.value["handle"] === "string") {
+          handleCandidates.add(entry.value["handle"]);
+        }
+      }
 
-      // Delete all secondary indexes and owned secrets first; delete ["user", userId] last
-      // so any retry remains idempotent until full GDPR erasure completes.
-      const secondaryDeletes: Promise<unknown>[] = [];
+      const [handleChecks, pairingReads] = await Promise.all([
+        Promise.all(
+          [...handleCandidates].map(async (h) => ({
+            handle: h,
+            idx: await table.get(handleKey(h)),
+          })),
+        ),
+        Promise.all(
+          pairingPage.entries
+            .filter(
+              (
+                entry,
+              ): entry is { readonly key: TupleKey; readonly value: { readonly [k: string]: JsonValue } } =>
+                isJsonObject(entry.value) && typeof entry.value["codeHash"] === "string",
+            )
+            .map(async (entry) => {
+              const codeHash = String(entry.value["codeHash"]);
+              return { codeHash, res: await table.get(pairingKey(codeHash)) };
+            }),
+        ),
+      ]);
+
+      // Phase 1: delete ALL primary secrets and global lookup indexes FIRST so retries
+      // remain 100% recoverable until every secret and index is erased.
+      const primaryDeletes: Promise<unknown>[] = [];
+      const trackingKeysToDelete: TupleKey[] = [];
 
       if (user.email !== null) {
         if (emailIdx !== null && emailIdx.found && decodeUserIdRef(emailIdx.value) === userId) {
-          secondaryDeletes.push(table.rm(emailIndexKey(user.email)));
+          primaryDeletes.push(table.rm(emailIndexKey(user.email)));
         }
-        secondaryDeletes.push(table.rm(otpKey(user.email)));
+        primaryDeletes.push(table.rm(otpKey(user.email)));
+        primaryDeletes.push(table.rm(otpCooldownKey(user.email)));
       }
 
-      if (user.handle !== null) {
-        if (hIdx !== null && hIdx.found && decodeUserIdRef(hIdx.value) === userId) {
-          secondaryDeletes.push(table.rm(handleKey(user.handle)));
+      for (const item of handleChecks) {
+        if (item.idx.found && decodeUserIdRef(item.idx.value) === userId) {
+          primaryDeletes.push(
+            table.rm(
+              handleKey(item.handle),
+              item.idx.version !== undefined ? { expectedVersion: item.idx.version } : undefined,
+            ),
+          );
         }
+        trackingKeysToDelete.push(userHandleKey(userId, item.handle));
       }
 
       for (const item of providerChecks) {
         if (item.idx.found && decodeUserIdRef(item.idx.value) === userId) {
-          secondaryDeletes.push(table.rm(providerIndexKey(item.link.provider, item.link.subject)));
+          primaryDeletes.push(table.rm(providerIndexKey(item.link.provider, item.link.subject)));
         }
       }
 
@@ -1233,31 +1527,38 @@ export function createAuthEngine(
         if (isJsonObject(entry.value) && typeof entry.value["tokenHash"] === "string") {
           const tokenHash = entry.value["tokenHash"];
           sessionsRevoked += 1;
-          secondaryDeletes.push(table.rm(sessionKey(tokenHash)));
-          secondaryDeletes.push(table.rm(userSessionKey(userId, tokenHash)));
+          primaryDeletes.push(table.rm(sessionKey(tokenHash)));
+          trackingKeysToDelete.push(userSessionKey(userId, tokenHash));
         }
       }
 
       for (const entry of revokedSessionPage.entries) {
         if (isJsonObject(entry.value) && typeof entry.value["tokenHash"] === "string") {
           const tokenHash = entry.value["tokenHash"];
-          secondaryDeletes.push(table.rm(sessionKey(tokenHash)));
-          secondaryDeletes.push(table.rm(userRevokedSessionKey(userId, tokenHash)));
+          primaryDeletes.push(table.rm(sessionKey(tokenHash)));
+          trackingKeysToDelete.push(userRevokedSessionKey(userId, tokenHash));
         }
       }
 
       for (const item of pairingReads) {
-        secondaryDeletes.push(table.rm(userPairingKey(userId, item.codeHash)));
-        secondaryDeletes.push(table.rm(pairingKey(item.codeHash)));
+        trackingKeysToDelete.push(userPairingKey(userId, item.codeHash));
         if (item.res.found) {
           const decoded = decodePairing(item.res.value);
-          if (decoded !== null) {
-            secondaryDeletes.push(table.rm(pairingBySecretKey(decoded.secretHash)));
+          if (decoded !== null && decoded.userId === userId) {
+            primaryDeletes.push(table.rm(pairingKey(item.codeHash)));
+            primaryDeletes.push(table.rm(pairingBySecretKey(decoded.secretHash)));
           }
         }
       }
 
-      await Promise.all(secondaryDeletes);
+      if (primaryDeletes.length > 0) {
+        await Promise.all(primaryDeletes);
+      }
+      // Phase 2: delete user-owned tracking indexes ONLY after Phase 1 succeeds.
+      if (trackingKeysToDelete.length > 0) {
+        await Promise.all(trackingKeysToDelete.map((key) => table.rm(key)));
+      }
+      // Phase 3: delete primary user record last.
       await table.rm(userKey(userId));
 
       return {
@@ -1280,10 +1581,28 @@ export function createAuthEngine(
       }
 
       if (user === null) return null;
-      const sessionsRes = await table.count(["user_sessions", user.id]);
+      const sessionsPage = await table.scan(["user_sessions", user.id], { limit: 1000 });
+      const sessionChecks = await Promise.all(
+        sessionsPage.entries
+          .filter(
+            (
+              entry,
+            ): entry is { readonly key: TupleKey; readonly value: { readonly [k: string]: JsonValue } } =>
+              isJsonObject(entry.value) && typeof entry.value["tokenHash"] === "string",
+          )
+          .map((entry) => table.get(sessionKey(String(entry.value["tokenHash"])))),
+      );
+      let activeSessionCount = 0;
+      for (const res of sessionChecks) {
+        if (!res.found) continue;
+        const decoded = decodeSession(res.value);
+        if (decoded !== null && decoded.revokedAt === null) {
+          activeSessionCount += 1;
+        }
+      }
       return {
         user,
-        activeSessionCount: sessionsRes.count,
+        activeSessionCount,
       };
     },
 
