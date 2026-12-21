@@ -1,0 +1,105 @@
+{
+  "schemaVersion": 1,
+  "slug": "auth",
+  "name": "Auth",
+  "summary": "Sharded KeystoneDB authentication service with email OTP, sessions, OAuth PKCE, device pairing, and Access-gated /mcp",
+  "description": "Self-hosted Cloudflare Worker authentication unit backed by embedded KeystoneDB Durable Objects. Exposes a typed Auth WorkerEntrypoint for hashed-only email OTP challenges, hashed-only revocable sessions, CAS-safe unique handles, single-use OAuth PKCE flows (with Sign-in with Cloudflare defaults), CLI/TV device pairing, GDPR user erasure, HttpOnly cookie + constant-time CSRF helpers, and an optional fail-closed Cloudflare Access-gated operator API & Streamable HTTP /mcp surface.",
+  "category": "auth",
+  "primitives": [
+    "workers",
+    "durable-objects-sqlite",
+    "service-bindings",
+    "cloudflare-access"
+  ],
+  "workerName": "auth-worker",
+  "rpc": {
+    "bindingName": "AUTH",
+    "entrypoint": "Auth",
+    "serviceType": "Service<Auth>"
+  },
+  "env": [
+    {
+      "name": "AUTH_OTP_TTL_MS",
+      "kind": "var",
+      "required": false,
+      "description": "Lifetime in milliseconds of an email OTP challenge (default 600000 = 10 minutes)."
+    },
+    {
+      "name": "AUTH_OTP_COOLDOWN_MS",
+      "kind": "var",
+      "required": false,
+      "description": "Minimum resend cooldown in milliseconds per email (default 30000 = 30 seconds)."
+    },
+    {
+      "name": "AUTH_OTP_MAX_ATTEMPTS",
+      "kind": "var",
+      "required": false,
+      "description": "Maximum failed OTP verification attempts before the challenge is invalidated (default 5)."
+    },
+    {
+      "name": "AUTH_SESSION_TTL_MS",
+      "kind": "var",
+      "required": false,
+      "description": "Lifetime in milliseconds of issued sessions (default 2592000000 = 30 days)."
+    },
+    {
+      "name": "AUTH_OAUTH_STATE_TTL_MS",
+      "kind": "var",
+      "required": false,
+      "description": "Lifetime in milliseconds of single-use OAuth PKCE state tokens (default 600000 = 10 minutes)."
+    },
+    {
+      "name": "AUTH_PAIRING_TTL_MS",
+      "kind": "var",
+      "required": false,
+      "description": "Lifetime in milliseconds of device/CLI/TV pairing challenges (default 600000 = 10 minutes)."
+    },
+    {
+      "name": "ACCESS_TEAM_DOMAIN",
+      "kind": "var",
+      "required": false,
+      "description": "Cloudflare Zero Trust team domain (<team>.cloudflareaccess.com) to enable /admin/api/* and /mcp."
+    },
+    {
+      "name": "ACCESS_AUD",
+      "kind": "var",
+      "required": false,
+      "description": "64-character lowercase hex AUD tag of the Cloudflare Access application protecting the operator surface."
+    },
+    {
+      "name": "ACCESS_ALLOWED_EMAILS",
+      "kind": "var",
+      "required": false,
+      "description": "Optional comma-separated allowlist of verified operator emails permitted on /admin/api/* and /mcp."
+    }
+  ],
+  "console": {
+    "supported": true,
+    "accessRequired": true,
+    "description": "Optional fail-closed operator HTTP API (/admin/api/*) and Streamable HTTP /mcp endpoint on a custom domain protected by Cloudflare Access JWT verification. Returns 404 in pure RPC-only mode when Access is not configured."
+  },
+  "integration": {
+    "file": "INTEGRATE.md",
+    "filesToCustomize": [
+      "cloudflare.config.ts",
+      "package.json"
+    ],
+    "steps": [
+      "Rename `WORKER_NAME` in `cloudflare.config.ts` (and `name` in `package.json`) to match your app's naming convention before first deploy.",
+      "Bind the Auth entrypoint in your app Worker's `cloudflare.config.ts`: `AUTH: bindings.worker({ worker: \"<auth-worker-name>\", exportName: \"Auth\" })`.",
+      "Call `await env.AUTH.startEmailChallenge({ email })` and deliver the returned one-time `code` via your email provider; verify with `await env.AUTH.verifyEmailChallenge({ email, code })` and set the `HttpOnly; Secure; SameSite=Lax` cookie using `buildSessionCookie(session.token)`.",
+      "Validate sessions on incoming requests with `await env.AUTH.verifySession({ token })` and protect browser mutations with `verifyCsrfToken` / `assertCsrfOrigin`.",
+      "Optionally attach a custom domain protected by Cloudflare Access and set `ACCESS_TEAM_DOMAIN` + `ACCESS_AUD` (plus optional `ACCESS_ALLOWED_EMAILS`) in `cloudflare.config.ts` to enable `/admin/api/*` and `/mcp`.",
+      "Keep `workersDev: false` and `previewUrls: false` in `cloudflare.config.ts`, then run `bun run check` and `bun run deploy`."
+    ],
+    "verify": [
+      "bun install",
+      "bun run typecheck",
+      "bun run test",
+      "bun run specs:check",
+      "bun run specs:test",
+      "bun run semguard:check",
+      "bun run build"
+    ]
+  }
+}

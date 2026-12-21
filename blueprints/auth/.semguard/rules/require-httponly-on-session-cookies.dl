@@ -1,0 +1,19 @@
+% Session cookie builders in src/ must always set HttpOnly and Secure.
+%
+% Session cookies without HttpOnly are readable by document.cookie and vulnerable to XSS session theft.
+has_httponly(Fn) :-
+  ts:expr(_, Fn, "string", "HttpOnly", _, _).
+
+has_secure(Fn) :-
+  ts:expr(_, Fn, "string", "Secure", _, _).
+
+ts:function(Fn, _, _, File, Line),
+symbol(Fn, "function", Name),
+matchesRegex(File, "(^|/)src/"),
+matchesRegex(Name, "^(build|clear|set).*SessionCookie$"),
+!has_httponly(Fn);
+ts:function(Fn, _, _, File, Line),
+symbol(Fn, "function", Name),
+matchesRegex(File, "(^|/)src/"),
+matchesRegex(Name, "^(build|clear|set).*SessionCookie$"),
+!has_secure(Fn)

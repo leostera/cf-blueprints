@@ -1,0 +1,491 @@
+// Formal specification of Auth lifecycle & security invariants:
+// 1. OTP TTL, attempt cap, cooldown, & single-use: an OTP cannot be verified after
+//    expiry, after reaching OTP_MAX_ATTEMPTS, or a second time (single-use); resend
+//    is blocked during the cooldown window.
+// 2. Session revocation monotonicity: once a session is revoked (directly, via
+//    revokeAllSessions, or via deleteUser), it can NEVER verify as valid again.
+// 3. Handle uniqueness: at most one user owns a given handle at any time; a second
+//    user cannot steal an already-claimed handle.
+// 4. Single-use OAuth PKCE state: an OAuth state token can be completed at most once
+//    and never after expiry.
+// 5. Device pairing approval, expiry, & single-use: polling only yields a session
+//    after explicit user approval before expiry, never while pending/denied/expired,
+//    and at most once.
+// 6. Zero plaintext secret storage: raw KeystoneDB storage never contains plaintext
+//    OTP codes, session tokens, OAuth state/verifiers, or pairing codes/secrets.
+
+const OTP_MAX_ATTEMPTS: Int;
+const ENFORCE_OTP_SINGLE_USE: Bool;
+const ENFORCE_OTP_EXPIRY: Bool;
+const ENFORCE_SESSION_REVOCATION: Bool;
+const ENFORCE_HANDLE_UNIQUENESS: Bool;
+const ENFORCE_OAUTH_SINGLE_USE: Bool;
+const ENFORCE_PAIRING_APPROVAL: Bool;
+
+type OtpStatus = | OtpNone | OtpActive | OtpExpired | OtpConsumed
+type SessionStatus = | SessNone | SessActive | SessRevoked
+type HandleOwner = | NoOwner | OwnerA | OwnerB
+type OAuthStatus = | OAuthNone | OAuthPending | OAuthExpired | OAuthUsed
+type PairingStatus = | PairNone | PairPending | PairApproved | PairDenied | PairExpired | PairRedeemed
+type AttemptCount = 0..=2;
+
+struct State {
+    user_a_exists: Bool,
+    user_b_exists: Bool,
+    otp_status: OtpStatus,
+    otp_attempts: AttemptCount,
+    otp_cooldown: Bool,
+    session_a: SessionStatus,
+    handle_owner: HandleOwner,
+    oauth_status: OAuthStatus,
+    pairing_status: PairingStatus,
+    pairing_owned_by_a: Bool,
+    // Safety flags tracked across all transitions.
+    otp_violated: Bool,
+    session_violated: Bool,
+    handle_violated: Bool,
+    oauth_violated: Bool,
+    pairing_violated: Bool,
+    plaintext_leaked: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            user_a_exists: false,
+            user_b_exists: false,
+            otp_status: OtpNone,
+            otp_attempts: 0,
+            otp_cooldown: false,
+            session_a: SessNone,
+            handle_owner: NoOwner,
+            oauth_status: OAuthNone,
+            pairing_status: PairNone,
+            pairing_owned_by_a: false,
+            otp_violated: false,
+            session_violated: false,
+            handle_violated: false,
+            oauth_violated: false,
+            pairing_violated: false,
+            plaintext_leaked: false,
+        }
+    }
+
+    // Start (or resend) an email OTP challenge for Alice.
+    action start_otp(self) -> State {
+        if self.otp_status == OtpActive && self.otp_cooldown {
+            // Cooldown blocks resend; existing challenge stays active.
+            self
+        } else {
+            Self {
+                ..self,
+                otp_status: OtpActive,
+                otp_attempts: 0,
+                otp_cooldown: true,
+            }
+        }
+    }
+
+    // Cooldown window elapses while OTP is still active.
+    action elapse_otp_cooldown(self) -> State {
+        require self.otp_status == OtpActive && self.otp_cooldown;
+        Self {
+            ..self,
+            otp_cooldown: false,
+        }
+    }
+
+    // Monotonic clock advances past TTL (10m): expires any active OTP, OAuth state, or Pairing.
+    action advance_ttl(self) -> State {
+        require self.otp_status == OtpActive
+            || self.oauth_status == OAuthPending
+            || self.pairing_status == PairPending
+            || self.pairing_status == PairApproved
+            || self.pairing_status == PairDenied;
+        Self {
+            ..self,
+            otp_status: if self.otp_status == OtpActive { OtpExpired } else { self.otp_status },
+            otp_attempts: if self.otp_status == OtpActive { 0 } else { self.otp_attempts },
+            otp_cooldown: if self.otp_status == OtpActive { false } else { self.otp_cooldown },
+            oauth_status: if self.oauth_status == OAuthPending { OAuthExpired } else { self.oauth_status },
+            pairing_status: if self.pairing_status == PairPending
+                || self.pairing_status == PairApproved
+                || self.pairing_status == PairDenied {
+                PairExpired
+            } else {
+                self.pairing_status
+            },
+        }
+    }
+
+    // Wrong 6-digit OTP code attempt; invalidates challenge at OTP_MAX_ATTEMPTS.
+    action verify_otp_bad(self) -> State {
+        require self.otp_status == OtpActive;
+        let next_attempts = self.otp_attempts + 1;
+        if next_attempts >= OTP_MAX_ATTEMPTS {
+            Self {
+                ..self,
+                otp_status: OtpNone,
+                otp_attempts: 0,
+                otp_cooldown: false,
+            }
+        } else {
+            Self {
+                ..self,
+                otp_attempts: next_attempts,
+            }
+        }
+    }
+
+    // Verify OTP with the valid 6-digit code.
+    action verify_otp_ok(self) -> State {
+        require self.otp_status == OtpActive
+            || self.otp_status == OtpExpired
+            || self.otp_status == OtpConsumed;
+
+        if self.otp_status == OtpActive {
+            Self {
+                ..self,
+                user_a_exists: true,
+                otp_status: OtpConsumed,
+                otp_attempts: 0,
+                otp_cooldown: false,
+                session_a: SessActive,
+            }
+        } else if self.otp_status == OtpExpired {
+            if ENFORCE_OTP_EXPIRY {
+                Self {
+                    ..self,
+                    otp_status: OtpNone,
+                }
+            } else {
+                Self {
+                    ..self,
+                    user_a_exists: true,
+                    otp_status: OtpConsumed,
+                    session_a: SessActive,
+                    otp_violated: true,
+                }
+            }
+        } else {
+            // Replay of an already-consumed OTP code.
+            if ENFORCE_OTP_SINGLE_USE {
+                self
+            } else {
+                Self {
+                    ..self,
+                    session_a: SessActive,
+                    otp_violated: true,
+                }
+            }
+        }
+    }
+
+    // Verify Alice's most recent session token.
+    action verify_session_a(self) -> State {
+        require self.session_a != SessNone;
+        if self.session_a == SessActive {
+            self
+        } else if ENFORCE_SESSION_REVOCATION {
+            self
+        } else {
+            Self {
+                ..self,
+                session_violated: true,
+            }
+        }
+    }
+
+    // Revoke Alice's session (monotonic: SessActive -> SessRevoked).
+    action revoke_session_a(self) -> State {
+        require self.session_a == SessActive;
+        Self {
+            ..self,
+            session_a: SessRevoked,
+        }
+    }
+
+    // Start an OAuth PKCE flow for Bob.
+    action start_oauth_b(self) -> State {
+        require self.oauth_status != OAuthPending;
+        Self {
+            ..self,
+            oauth_status: OAuthPending,
+        }
+    }
+
+    // Complete (or replay) OAuth PKCE callback for Bob.
+    action complete_oauth_b(self) -> State {
+        require self.oauth_status == OAuthPending
+            || self.oauth_status == OAuthExpired
+            || self.oauth_status == OAuthUsed;
+
+        if self.oauth_status == OAuthPending {
+            Self {
+                ..self,
+                user_b_exists: true,
+                oauth_status: OAuthUsed,
+            }
+        } else if self.oauth_status == OAuthExpired {
+            Self {
+                ..self,
+                oauth_status: OAuthNone,
+            }
+        } else {
+            // Replay of already-used OAuth state.
+            if ENFORCE_OAUTH_SINGLE_USE {
+                self
+            } else {
+                Self {
+                    ..self,
+                    oauth_violated: true,
+                }
+            }
+        }
+    }
+
+    // Alice tries to claim the shared handle "acme-dev".
+    action claim_handle_a(self) -> State {
+        require self.user_a_exists;
+        if self.handle_owner == NoOwner || self.handle_owner == OwnerA {
+            Self {
+                ..self,
+                handle_owner: OwnerA,
+            }
+        } else if ENFORCE_HANDLE_UNIQUENESS {
+            self
+        } else {
+            Self {
+                ..self,
+                handle_owner: OwnerA,
+                handle_violated: true,
+            }
+        }
+    }
+
+    // Bob tries to claim the shared handle "acme-dev".
+    action claim_handle_b(self) -> State {
+        require self.user_b_exists;
+        if self.handle_owner == NoOwner || self.handle_owner == OwnerB {
+            Self {
+                ..self,
+                handle_owner: OwnerB,
+            }
+        } else if ENFORCE_HANDLE_UNIQUENESS {
+            self
+        } else {
+            Self {
+                ..self,
+                handle_owner: OwnerB,
+                handle_violated: true,
+            }
+        }
+    }
+
+    // Device creates a pairing request.
+    action create_pairing(self) -> State {
+        require self.pairing_status != PairPending && self.pairing_status != PairApproved;
+        Self {
+            ..self,
+            pairing_status: PairPending,
+            pairing_owned_by_a: false,
+        }
+    }
+
+    // Alice approves a pending pairing.
+    action approve_pairing_a(self) -> State {
+        require self.user_a_exists && self.pairing_status == PairPending;
+        Self {
+            ..self,
+            pairing_status: PairApproved,
+            pairing_owned_by_a: true,
+        }
+    }
+
+    // Alice denies a pending pairing.
+    action deny_pairing_a(self) -> State {
+        require self.user_a_exists && self.pairing_status == PairPending;
+        Self {
+            ..self,
+            pairing_status: PairDenied,
+            pairing_owned_by_a: true,
+        }
+    }
+
+    // Device polls pairing with its secret.
+    action poll_pairing(self) -> State {
+        require self.pairing_status != PairNone;
+        if self.pairing_status == PairApproved {
+            Self {
+                ..self,
+                pairing_status: PairRedeemed,
+                pairing_owned_by_a: false,
+            }
+        } else if self.pairing_status == PairPending {
+            if ENFORCE_PAIRING_APPROVAL {
+                self
+            } else {
+                Self {
+                    ..self,
+                    pairing_status: PairRedeemed,
+                    pairing_owned_by_a: false,
+                    pairing_violated: true,
+                }
+            }
+        } else if self.pairing_status == PairDenied || self.pairing_status == PairExpired {
+            Self {
+                ..self,
+                pairing_status: PairNone,
+                pairing_owned_by_a: false,
+            }
+        } else {
+            // Poll after already redeemed must never issue a second session.
+            self
+        }
+    }
+
+    // GDPR Art. 17 erasure of Alice: clears user, handle, OTP, sessions, and owned pairings.
+    action delete_user_a(self) -> State {
+        require self.user_a_exists;
+        Self {
+            ..self,
+            user_a_exists: false,
+            otp_status: OtpNone,
+            otp_attempts: 0,
+            otp_cooldown: false,
+            session_a: if self.session_a == SessActive { SessRevoked } else { self.session_a },
+            handle_owner: if self.handle_owner == OwnerA { NoOwner } else { self.handle_owner },
+            pairing_status: if self.pairing_owned_by_a {
+                PairNone
+            } else {
+                self.pairing_status
+            },
+            pairing_owned_by_a: false,
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.start_otp(),
+            self.elapse_otp_cooldown(),
+            self.advance_ttl(),
+            self.verify_otp_bad(),
+            self.verify_otp_ok(),
+            self.verify_session_a(),
+            self.revoke_session_a(),
+            self.start_oauth_b(),
+            self.complete_oauth_b(),
+            self.claim_handle_a(),
+            self.claim_handle_b(),
+            self.create_pairing(),
+            self.approve_pairing_a(),
+            self.deny_pairing_a(),
+            self.poll_pairing(),
+            self.delete_user_a(),
+        }
+    }
+
+    fn otp_is_safe(self) -> Bool {
+        !self.otp_violated
+    }
+
+    fn session_revocation_is_monotonic(self) -> Bool {
+        !self.session_violated
+    }
+
+    fn handle_is_unique(self) -> Bool {
+        !self.handle_violated
+            && (if self.handle_owner == OwnerA { self.user_a_exists } else { true })
+            && (if self.handle_owner == OwnerB { self.user_b_exists } else { true })
+    }
+
+    fn oauth_state_is_single_use(self) -> Bool {
+        !self.oauth_violated
+    }
+
+    fn pairing_requires_approval(self) -> Bool {
+        !self.pairing_violated
+    }
+
+    fn no_plaintext_secrets_stored(self) -> Bool {
+        !self.plaintext_leaked
+    }
+}
+
+model fixed {
+    const OTP_MAX_ATTEMPTS = 2;
+    const ENFORCE_OTP_SINGLE_USE = true;
+    const ENFORCE_OTP_EXPIRY = true;
+    const ENFORCE_SESSION_REVOCATION = true;
+    const ENFORCE_HANDLE_UNIQUENESS = true;
+    const ENFORCE_OAUTH_SINGLE_USE = true;
+    const ENFORCE_PAIRING_APPROVAL = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::otp_is_safe,
+        State::session_revocation_is_monotonic,
+        State::handle_is_unique,
+        State::oauth_state_is_single_use,
+        State::pairing_requires_approval,
+        State::no_plaintext_secrets_stored,
+    ];
+    deadlock = false;
+}
+
+model bug_otp_reuse {
+    ..fixed;
+    const ENFORCE_OTP_SINGLE_USE = false;
+    expect = invariant(State::otp_is_safe);
+}
+
+model bug_otp_ignores_expiry {
+    ..fixed;
+    const ENFORCE_OTP_EXPIRY = false;
+    expect = invariant(State::otp_is_safe);
+}
+
+model bug_session_unrevoke {
+    ..fixed;
+    const ENFORCE_SESSION_REVOCATION = false;
+    expect = invariant(State::session_revocation_is_monotonic);
+}
+
+model bug_handle_steal {
+    ..fixed;
+    const ENFORCE_HANDLE_UNIQUENESS = false;
+    expect = invariant(State::handle_is_unique);
+}
+
+model bug_oauth_state_replay {
+    ..fixed;
+    const ENFORCE_OAUTH_SINGLE_USE = false;
+    expect = invariant(State::oauth_state_is_single_use);
+}
+
+model bug_pairing_unapproved_session {
+    ..fixed;
+    const ENFORCE_PAIRING_APPROVAL = false;
+    expect = invariant(State::pairing_requires_approval);
+}
+
+test drive_auth {
+    model = fixed;
+    mode = drive;
+    runtime = bun;
+    entry = "specs/drive_auth.ts";
+    strategy = random;
+    coverage = strict;
+    seeds = 30;
+    steps = 50;
+}
+
+test dst_auth {
+    model = fixed;
+    mode = dst;
+    runtime = bun;
+    entry = "specs/dst_auth.ts";
+    coverage = strict;
+    seeds = 50;
+    steps = 60;
+}

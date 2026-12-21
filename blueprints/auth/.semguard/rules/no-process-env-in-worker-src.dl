@@ -1,0 +1,7 @@
+% Do not read process.env inside Worker src/ modules.
+%
+% Cloudflare Workers must receive configuration through typed `env` bindings, never Node `process.env`.
+ts:expr(Member, _, "member", "env", File, Line),
+matchesRegex(File, "(^|/)src/"),
+ts:operand(Member, 0, Receiver),
+ts:expr(Receiver, _, "name", "process", File, _)

@@ -28,6 +28,24 @@
         "vitest": "^5.1.2",
       },
     },
+    "blueprints/auth": {
+      "name": "auth-worker",
+      "version": "0.1.0",
+      "dependencies": {
+        "jose": "^6.3.1",
+        "keystonedb": "^0.5.0",
+      },
+      "devDependencies": {
+        "@cloudflare/vite-plugin": "^2.2.1",
+        "@cloudflare/vitest-plugin": "^1.13.1",
+        "@cloudflare/workers-types": "^5.20261217.1",
+        "@types/node": "^25.6.0",
+        "cf": "^1.2.0",
+        "typescript": "^5.9.3",
+        "vite": "^8.4.5",
+        "vitest": "^5.1.2",
+      },
+    },
     "blueprints/gdpr-privacy": {
       "name": "gdpr-privacy-worker",
       "version": "0.1.0",
@@ -325,6 +343,8 @@
     "admin-console-worker": ["admin-console-worker@workspace:blueprints/admin-console"],
 
     "assertion-error": ["assertion-error@2.0.1", "", {}, "sha512-Izi8RQcffqCeNVgFigKli1ssklIbpHnCYc6AknXGYoB6grJqyeby7jv12JUQgmTAnIDnbck1uxksT4dzN3PWBA=="],
+
+    "auth-worker": ["auth-worker@workspace:blueprints/auth"],
 
     "better-result": ["better-result@2.10.0", "", {}, "sha512-oQhh0y1qo2/ZKdAAEvHZAqKKiHOFU5k/bW96fE2ScgQOVkJRiHwB+nOS1SgFsYqRlxMDWvefXi9Q3px7QvgNDw=="],
 

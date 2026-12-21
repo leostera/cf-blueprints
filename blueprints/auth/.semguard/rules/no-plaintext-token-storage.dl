@@ -1,0 +1,17 @@
+% Never persist plaintext OTP codes, session tokens, OAuth state/verifiers, or pairing secrets to KeystoneDB.
+%
+% Storage encoders and table.put calls in src/ must only persist SHA-256 hashes (codeHash, tokenHash, stateHash, secretHash).
+ts:function(Fn, _, _, File, _),
+symbol(Fn, "function", Name),
+matchesRegex(File, "(^|/)src/"),
+matchesRegex(Name, "^encode(Otp|Session|OAuthState|Pairing)$"),
+ts:expr(Obj, Fn, "object", _, File, Line),
+ts:property(Obj, Key, _),
+matchesRegex(Key, "^(code|otpCode|token|sessionToken|rawToken|state|codeVerifier|deviceSecret|userCode|secret|password)$");
+ts:expr(Call, _, "call", _, File, Line),
+matchesRegex(File, "(^|/)src/"),
+ts:operand(Call, 0, Callee),
+ts:expr(Callee, _, "member", "put", File, _),
+ts:argument(Call, 1, Obj),
+ts:property(Obj, Key, _),
+matchesRegex(Key, "^(code|otpCode|token|sessionToken|rawToken|state|codeVerifier|deviceSecret|userCode|secret|password)$")
