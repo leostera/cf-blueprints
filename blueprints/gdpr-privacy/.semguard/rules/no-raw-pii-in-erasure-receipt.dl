@@ -1,0 +1,8 @@
+% Erasure receipt objects must never include raw PII fields (email, name, subjectId, phone, address, ipAddress, username).
+%
+% GDPR Art. 17 deletion receipts may retain only the SHA-256 subjectHash, timestamps, and erased target names.
+ts:expr(Obj, _, "object", _, File, Line),
+matchesRegex(File, "(^|/)src/"),
+ts:property(Obj, "receiptId", _),
+ts:property(Obj, PiiKey, _),
+matchesRegex(PiiKey, "^(email|name|fullName|subjectId|phone|address|ipAddress|username)$")

@@ -1,0 +1,237 @@
+// Formal specification of GDPR Privacy fail-closed HTTP & Cloudflare Access gate:
+// 1. Optional public /privacy notice: GET /privacy returns 200 ONLY when
+//    PRIVACY_NOTICE_ENABLED === "true"; otherwise it returns 404.
+// 2. Pure RPC-only mode: when Access config is unconfigured, every operator request
+//    (/admin/api/*, /mcp) is refused (404) and operator access is never granted.
+// 3. Malformed Access config or unavailable JWKS fails closed (503).
+// 4. Cryptographic JWT requirement: missing, invalid, expired, or wrong-aud JWTs
+//    are refused (401) even when a spoofed email header is supplied.
+// 5. Cross-site write protection: cross-site POST/DELETE writes are refused (403)
+//    even with a valid Access JWT.
+// 6. Verified grant only: operator access is granted if and only if Access config is
+//    valid, JWKS is available, the JWT is cryptographically verified (allowed email,
+//    unexpired), and the request is not a cross-site write.
+
+const FAIL_CLOSED_UNCONFIGURED: Bool;
+const REQUIRE_VERIFIED_JWT: Bool;
+const BLOCK_CROSS_SITE_WRITES: Bool;
+const GATE_PRIVACY_NOTICE: Bool;
+
+type RouteKind = | OperatorRoute | PrivacyRoute
+type AccessConfigState = | Unconfigured | Malformed | Valid | KeysDown
+type JwtState = | Missing | InvalidOrExpired | ValidAllowed | ValidDisallowed
+type RequestKind = | SafeRead | SameOriginWrite | CrossSiteWrite
+type HttpDecision =
+    | Pending
+    | Granted
+    | PrivacyServed
+    | Denied404
+    | Denied503
+    | Denied401
+    | Denied403
+
+struct State {
+    route: RouteKind,
+    privacy_enabled: Bool,
+    config: AccessConfigState,
+    jwt: JwtState,
+    spoofed_email_header: Bool,
+    req_kind: RequestKind,
+    decision: HttpDecision,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            route: OperatorRoute,
+            privacy_enabled: false,
+            config: Unconfigured,
+            jwt: Missing,
+            spoofed_email_header: false,
+            req_kind: SafeRead,
+            decision: Pending,
+        }
+    }
+
+    action set_privacy_flag(self, enabled: Bool) -> State {
+        Self {
+            ..self,
+            privacy_enabled: enabled,
+            decision: Pending,
+        }
+    }
+
+    action set_config(self, next_config: AccessConfigState) -> State {
+        Self {
+            ..self,
+            config: next_config,
+            decision: Pending,
+        }
+    }
+
+    action set_request(
+        self,
+        next_route: RouteKind,
+        next_jwt: JwtState,
+        spoofed_header: Bool,
+        next_kind: RequestKind,
+    ) -> State {
+        Self {
+            ..self,
+            route: next_route,
+            jwt: next_jwt,
+            spoofed_email_header: spoofed_header,
+            req_kind: next_kind,
+            decision: Pending,
+        }
+    }
+
+    action evaluate_http(self) -> State {
+        let next_decision = match self.route {
+            PrivacyRoute => {
+                if self.privacy_enabled || !GATE_PRIVACY_NOTICE {
+                    PrivacyServed
+                } else {
+                    Denied404
+                }
+            }
+            OperatorRoute => match self.config {
+                Unconfigured => if FAIL_CLOSED_UNCONFIGURED { Denied404 } else { Granted },
+                Malformed => Denied503,
+                KeysDown => match self.jwt {
+                    Missing => Denied401,
+                    _ => Denied503,
+                },
+                Valid => {
+                    let auth_ok = match self.jwt {
+                        ValidAllowed => true,
+                        ValidDisallowed => false,
+                        Missing => !REQUIRE_VERIFIED_JWT && self.spoofed_email_header,
+                        InvalidOrExpired => !REQUIRE_VERIFIED_JWT && self.spoofed_email_header,
+                    };
+                    if !auth_ok {
+                        match self.jwt {
+                            ValidDisallowed => Denied403,
+                            _ => Denied401,
+                        }
+                    } else if self.req_kind == CrossSiteWrite && BLOCK_CROSS_SITE_WRITES {
+                        Denied403
+                    } else {
+                        Granted
+                    }
+                }
+            },
+        };
+        Self {
+            ..self,
+            decision: next_decision,
+        }
+    }
+
+    action stutter(self) -> State {
+        self
+    }
+
+    action next(self) -> State {
+        any {
+            self.set_privacy_flag(false),
+            self.set_privacy_flag(true),
+            self.set_config(Unconfigured),
+            self.set_config(Malformed),
+            self.set_config(Valid),
+            self.set_config(KeysDown),
+            self.set_request(PrivacyRoute, Missing, false, SafeRead),
+            self.set_request(OperatorRoute, Missing, false, SafeRead),
+            self.set_request(OperatorRoute, Missing, true, SafeRead),
+            self.set_request(OperatorRoute, InvalidOrExpired, true, SameOriginWrite),
+            self.set_request(OperatorRoute, ValidDisallowed, true, SafeRead),
+            self.set_request(OperatorRoute, ValidAllowed, false, SafeRead),
+            self.set_request(OperatorRoute, ValidAllowed, false, SameOriginWrite),
+            self.set_request(OperatorRoute, ValidAllowed, false, CrossSiteWrite),
+            self.evaluate_http(),
+            self.stutter(),
+        }
+    }
+
+    fn granted_implies_valid_access_and_jwt(self) -> Bool {
+        if self.decision == Granted {
+            self.route == OperatorRoute
+                && self.config == Valid
+                && self.jwt == ValidAllowed
+                && self.req_kind != CrossSiteWrite
+        } else {
+            true
+        }
+    }
+
+    fn privacy_served_only_when_enabled(self) -> Bool {
+        if self.decision == PrivacyServed {
+            self.route == PrivacyRoute && self.privacy_enabled
+        } else {
+            true
+        }
+    }
+}
+
+model fixed {
+    const FAIL_CLOSED_UNCONFIGURED = true;
+    const REQUIRE_VERIFIED_JWT = true;
+    const BLOCK_CROSS_SITE_WRITES = true;
+    const GATE_PRIVACY_NOTICE = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::granted_implies_valid_access_and_jwt,
+        State::privacy_served_only_when_enabled,
+    ];
+    inductive = [
+        State::granted_implies_valid_access_and_jwt,
+        State::privacy_served_only_when_enabled,
+    ];
+    deadlock = false;
+}
+
+model bug_open_without_access_config {
+    ..fixed;
+    const FAIL_CLOSED_UNCONFIGURED = false;
+    expect = invariant(State::granted_implies_valid_access_and_jwt);
+}
+
+model bug_trusts_spoofed_email_header {
+    ..fixed;
+    const REQUIRE_VERIFIED_JWT = false;
+    expect = invariant(State::granted_implies_valid_access_and_jwt);
+}
+
+model bug_allows_cross_site_write {
+    ..fixed;
+    const BLOCK_CROSS_SITE_WRITES = false;
+    expect = invariant(State::granted_implies_valid_access_and_jwt);
+}
+
+model bug_serves_privacy_when_disabled {
+    ..fixed;
+    const GATE_PRIVACY_NOTICE = false;
+    expect = invariant(State::privacy_served_only_when_enabled);
+}
+
+test drive_gdpr_access {
+    model = fixed;
+    mode = drive;
+    runtime = bun;
+    entry = "specs/drive_gdpr_access.ts";
+    strategy = random;
+    coverage = strict;
+    seeds = 30;
+    steps = 50;
+}
+
+test dst_gdpr_access {
+    model = fixed;
+    mode = dst;
+    runtime = bun;
+    entry = "specs/dst_gdpr_access.ts";
+    coverage = strict;
+    seeds = 50;
+    steps = 60;
+}

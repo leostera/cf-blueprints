@@ -1,0 +1,105 @@
+{
+  "schemaVersion": 1,
+  "slug": "gdpr-privacy",
+  "name": "GDPR Privacy",
+  "summary": "Consent ledger, secret-free Art. 20 exports, crash-resumable Art. 17 erasure, zero-JS privacy notice, and Access-gated /mcp",
+  "description": "Self-hosted Cloudflare Worker GDPR compliance unit backed by embedded KeystoneDB Durable Objects. Exposes a typed GdprPrivacy WorkerEntrypoint for monotonic versioned consent tracking with immutable audit history, strict secret-stripping Art. 20 portable JSON exports with SHA-256 checksums, idempotent crash-resumable multi-target Art. 17 erasure with non-PII deletion receipts, a zero-JS theme-aware HTML Privacy Policy generator, and an optional fail-closed Cloudflare Access-gated operator API & Streamable HTTP /mcp surface.",
+  "category": "compliance",
+  "primitives": [
+    "workers",
+    "durable-objects-sqlite",
+    "service-bindings",
+    "cloudflare-access"
+  ],
+  "workerName": "gdpr-privacy-worker",
+  "rpc": {
+    "bindingName": "GDPR",
+    "entrypoint": "GdprPrivacy",
+    "serviceType": "Service<GdprPrivacy>"
+  },
+  "env": [
+    {
+      "name": "PRIVACY_NOTICE_ENABLED",
+      "kind": "var",
+      "required": false,
+      "description": "Set to 'true' to serve the public zero-JS HTML Privacy Policy at GET /privacy (defaults to 'false', returning 404)."
+    },
+    {
+      "name": "PRIVACY_SERVICE_NAME",
+      "kind": "var",
+      "required": false,
+      "description": "Optional display name of your service rendered on GET /privacy."
+    },
+    {
+      "name": "PRIVACY_CONTROLLER_NAME",
+      "kind": "var",
+      "required": false,
+      "description": "Optional data controller legal entity or operator name rendered on GET /privacy."
+    },
+    {
+      "name": "PRIVACY_CONTACT_EMAIL",
+      "kind": "var",
+      "required": false,
+      "description": "Optional privacy contact email address rendered on GET /privacy."
+    },
+    {
+      "name": "PRIVACY_DOMAINS",
+      "kind": "var",
+      "required": false,
+      "description": "Optional comma-separated domains covered by the privacy notice rendered on GET /privacy."
+    },
+    {
+      "name": "PRIVACY_UPDATED_DATE",
+      "kind": "var",
+      "required": false,
+      "description": "Optional ISO date string (YYYY-MM-DD) for the last-updated date rendered on GET /privacy."
+    },
+    {
+      "name": "ACCESS_TEAM_DOMAIN",
+      "kind": "var",
+      "required": false,
+      "description": "Cloudflare Zero Trust team domain (<team>.cloudflareaccess.com) to enable /admin/api/* and /mcp."
+    },
+    {
+      "name": "ACCESS_AUD",
+      "kind": "var",
+      "required": false,
+      "description": "64-character lowercase hex AUD tag of the Cloudflare Access application protecting the operator surface."
+    },
+    {
+      "name": "ACCESS_ALLOWED_EMAILS",
+      "kind": "var",
+      "required": false,
+      "description": "Optional comma-separated allowlist of verified operator emails permitted on /admin/api/* and /mcp."
+    }
+  ],
+  "console": {
+    "supported": true,
+    "accessRequired": true,
+    "description": "Optional fail-closed operator HTTP API (/admin/api/*) and Streamable HTTP /mcp endpoint on a custom domain protected by Cloudflare Access JWT verification. Returns 404 in pure RPC-only mode when Access is not configured."
+  },
+  "integration": {
+    "file": "INTEGRATE.md",
+    "filesToCustomize": [
+      "cloudflare.config.ts",
+      "package.json"
+    ],
+    "steps": [
+      "Rename `WORKER_NAME` in `cloudflare.config.ts` (and `name` in `package.json`) to match your app's naming convention before first deploy.",
+      "Bind the GdprPrivacy entrypoint in your app Worker's `cloudflare.config.ts`: `GDPR: bindings.worker({ worker: \"<gdpr-privacy-worker-name>\", exportName: \"GdprPrivacy\" })`.",
+      "Record monotonic consents with `await env.GDPR.recordConsent({ subjectId, purpose, policyVersion, granted })` and build secret-free Art. 20 exports with `await env.GDPR.buildPortableExport({ subjectId, sources })`.",
+      "Orchestrate idempotent multi-service Art. 17 erasure with `startErasure({ subjectId, targets })`, erase each target service and call `recordTargetErased({ requestId, target })`, then finalize with `completeErasure({ requestId })` to receive a non-PII deletion receipt.",
+      "Optionally enable `PRIVACY_NOTICE_ENABLED: bindings.text(\"true\")` on a custom domain to serve `GET /privacy`, and/or configure `ACCESS_TEAM_DOMAIN` + `ACCESS_AUD` (plus optional `ACCESS_ALLOWED_EMAILS`) to enable `/admin/api/*` and `/mcp`.",
+      "Keep `workersDev: false` and `previewUrls: false` in `cloudflare.config.ts`, then run `bun run check` and `bun run deploy`."
+    ],
+    "verify": [
+      "bun install",
+      "bun run typecheck",
+      "bun run test",
+      "bun run specs:check",
+      "bun run specs:test",
+      "bun run semguard:check",
+      "bun run build"
+    ]
+  }
+}

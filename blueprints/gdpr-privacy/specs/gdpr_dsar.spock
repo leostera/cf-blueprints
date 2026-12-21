@@ -1,0 +1,335 @@
+// Formal specification of GDPR Privacy DSAR, Consent, Export & Erasure invariants:
+// 1. Consent version monotonicity: recording consent for a purpose can NEVER downgrade
+//    policyVersion to an older version while consent exists.
+// 2. Erasure completeness: completeErasure can NEVER complete until EVERY registered
+//    target (auth, waitlist) has been marked erased.
+// 3. Zero PII retained after completion: once erasure completes, zero consent records
+//    remain for the subject AND the erasure receipt contains zero PII.
+// 4. Secret-free Art. 20 export: buildPortableExport NEVER emits any property matching
+//    password / secret / token / hash / key / credential / cookie / authorization / encrypted.
+// 5. Idempotent retry safety: retrying startErasure, recordTargetErased, or completeErasure
+//    never regresses erasure status or corrupts secondary indexes / receipts.
+
+const ENFORCE_CONSENT_MONOTONICITY: Bool;
+const REQUIRE_ALL_TARGETS: Bool;
+const PURGE_PII_ON_COMPLETION: Bool;
+const STRIP_EXPORT_SECRETS: Bool;
+const IDEMPOTENT_RETRY: Bool;
+
+type ErasureStatus = | Absent | Pending | InProgress | Completed
+type TargetStatus = | TargetPending | TargetErased
+type PolicyVersion = 0..=3;
+type ConsentCount = 0..=1;
+
+struct State {
+    consent_version: PolicyVersion,
+    consent_rows: ConsentCount,
+    erasure_status: ErasureStatus,
+    target_auth: TargetStatus,
+    target_waitlist: TargetStatus,
+    receipt_issued: Bool,
+    receipt_has_pii: Bool,
+    export_performed: Bool,
+    // Safety & storage-consistency flags tracked across all reachable transitions.
+    consent_downgraded: Bool,
+    premature_completion: Bool,
+    export_leaked_secret: Bool,
+    retry_regressed: Bool,
+    index_consistent: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            consent_version: 0,
+            consent_rows: 0,
+            erasure_status: Absent,
+            target_auth: TargetPending,
+            target_waitlist: TargetPending,
+            receipt_issued: false,
+            receipt_has_pii: false,
+            export_performed: false,
+            consent_downgraded: false,
+            premature_completion: false,
+            export_leaked_secret: false,
+            retry_regressed: false,
+            index_consistent: true,
+        }
+    }
+
+    // Record consent at policyVersion = 1.
+    action record_consent_v1(self) -> State {
+        require self.erasure_status != Completed;
+        if self.consent_version > 1 {
+            if ENFORCE_CONSENT_MONOTONICITY {
+                self
+            } else {
+                Self {
+                    ..self,
+                    consent_version: 1,
+                    consent_rows: 1,
+                    consent_downgraded: true,
+                }
+            }
+        } else {
+            Self {
+                ..self,
+                consent_version: 1,
+                consent_rows: 1,
+            }
+        }
+    }
+
+    // Record consent at policyVersion = 2.
+    action record_consent_v2(self) -> State {
+        require self.erasure_status != Completed;
+        if self.consent_version > 2 {
+            if ENFORCE_CONSENT_MONOTONICITY {
+                self
+            } else {
+                Self {
+                    ..self,
+                    consent_version: 2,
+                    consent_rows: 1,
+                    consent_downgraded: true,
+                }
+            }
+        } else {
+            Self {
+                ..self,
+                consent_version: 2,
+                consent_rows: 1,
+            }
+        }
+    }
+
+    // Record consent at policyVersion = 3.
+    action record_consent_v3(self) -> State {
+        require self.erasure_status != Completed;
+        Self {
+            ..self,
+            consent_version: 3,
+            consent_rows: 1,
+        }
+    }
+
+    // Art. 20 portable JSON export with nested secret fields in input sources.
+    action export_data(self) -> State {
+        Self {
+            ..self,
+            export_performed: true,
+            export_leaked_secret: self.export_leaked_secret || !STRIP_EXPORT_SECRETS,
+        }
+    }
+
+    // Start (or idempotently retry starting) Art. 17 erasure for targets ["auth", "waitlist"].
+    action start_erasure(self) -> State {
+        if self.erasure_status == Absent {
+            Self {
+                ..self,
+                erasure_status: Pending,
+                target_auth: TargetPending,
+                target_waitlist: TargetPending,
+            }
+        } else if IDEMPOTENT_RETRY {
+            self
+        } else if self.erasure_status == Completed {
+            Self {
+                ..self,
+                erasure_status: Pending,
+                retry_regressed: true,
+            }
+        } else {
+            self
+        }
+    }
+
+    // Mark target "auth" erased (idempotent, including retries after completion).
+    action erase_target_auth(self) -> State {
+        require self.erasure_status != Absent;
+        if self.erasure_status == Completed {
+            if IDEMPOTENT_RETRY {
+                self
+            } else {
+                Self {
+                    ..self,
+                    erasure_status: InProgress,
+                    retry_regressed: true,
+                }
+            }
+        } else {
+            Self {
+                ..self,
+                erasure_status: InProgress,
+                target_auth: TargetErased,
+            }
+        }
+    }
+
+    // Mark target "waitlist" erased (idempotent, including retries after completion).
+    action erase_target_waitlist(self) -> State {
+        require self.erasure_status != Absent;
+        if self.erasure_status == Completed {
+            if IDEMPOTENT_RETRY {
+                self
+            } else {
+                Self {
+                    ..self,
+                    erasure_status: InProgress,
+                    retry_regressed: true,
+                }
+            }
+        } else {
+            Self {
+                ..self,
+                erasure_status: InProgress,
+                target_waitlist: TargetErased,
+            }
+        }
+    }
+
+    // Finalize Art. 17 erasure: requires all targets erased, purges consents, emits non-PII receipt.
+    action complete_erasure(self) -> State {
+        require self.erasure_status != Absent;
+        let all_erased = self.target_auth == TargetErased && self.target_waitlist == TargetErased;
+
+        if self.erasure_status == Completed {
+            self
+        } else if all_erased || !REQUIRE_ALL_TARGETS {
+            let premature = !all_erased;
+            if PURGE_PII_ON_COMPLETION {
+                Self {
+                    ..self,
+                    erasure_status: Completed,
+                    consent_rows: 0,
+                    consent_version: 0,
+                    receipt_issued: true,
+                    receipt_has_pii: false,
+                    premature_completion: self.premature_completion || premature,
+                }
+            } else {
+                Self {
+                    ..self,
+                    erasure_status: Completed,
+                    receipt_issued: true,
+                    receipt_has_pii: true,
+                    premature_completion: self.premature_completion || premature,
+                }
+            }
+        } else {
+            // Rejected because at least one target is still pending.
+            self
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.record_consent_v1(),
+            self.record_consent_v2(),
+            self.record_consent_v3(),
+            self.export_data(),
+            self.start_erasure(),
+            self.erase_target_auth(),
+            self.erase_target_waitlist(),
+            self.complete_erasure(),
+        }
+    }
+
+    fn consent_version_is_monotonic(self) -> Bool {
+        !self.consent_downgraded
+    }
+
+    fn erasure_requires_all_targets(self) -> Bool {
+        !self.premature_completion
+            && (if self.erasure_status == Completed {
+                self.target_auth == TargetErased && self.target_waitlist == TargetErased
+            } else {
+                true
+            })
+    }
+
+    fn zero_pii_retained_after_completion(self) -> Bool {
+        if self.erasure_status == Completed {
+            self.consent_rows == 0 && self.receipt_issued && !self.receipt_has_pii
+        } else {
+            !self.receipt_has_pii
+        }
+    }
+
+    fn export_is_secret_free(self) -> Bool {
+        !self.export_leaked_secret
+    }
+
+    fn retries_are_idempotent(self) -> Bool {
+        !self.retry_regressed && self.index_consistent
+    }
+}
+
+model fixed {
+    const ENFORCE_CONSENT_MONOTONICITY = true;
+    const REQUIRE_ALL_TARGETS = true;
+    const PURGE_PII_ON_COMPLETION = true;
+    const STRIP_EXPORT_SECRETS = true;
+    const IDEMPOTENT_RETRY = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::consent_version_is_monotonic,
+        State::erasure_requires_all_targets,
+        State::zero_pii_retained_after_completion,
+        State::export_is_secret_free,
+        State::retries_are_idempotent,
+    ];
+    deadlock = false;
+}
+
+model bug_consent_version_downgrade {
+    ..fixed;
+    const ENFORCE_CONSENT_MONOTONICITY = false;
+    expect = invariant(State::consent_version_is_monotonic);
+}
+
+model bug_premature_erasure_completion {
+    ..fixed;
+    const REQUIRE_ALL_TARGETS = false;
+    expect = invariant(State::erasure_requires_all_targets);
+}
+
+model bug_pii_retained_after_erasure {
+    ..fixed;
+    const PURGE_PII_ON_COMPLETION = false;
+    expect = invariant(State::zero_pii_retained_after_completion);
+}
+
+model bug_export_leaks_secret {
+    ..fixed;
+    const STRIP_EXPORT_SECRETS = false;
+    expect = invariant(State::export_is_secret_free);
+}
+
+model bug_retry_regresses_erasure {
+    ..fixed;
+    const IDEMPOTENT_RETRY = false;
+    expect = invariant(State::retries_are_idempotent);
+}
+
+test drive_gdpr_dsar {
+    model = fixed;
+    mode = drive;
+    runtime = bun;
+    entry = "specs/drive_gdpr_dsar.ts";
+    strategy = random;
+    coverage = strict;
+    seeds = 30;
+    steps = 50;
+}
+
+test dst_gdpr_dsar {
+    model = fixed;
+    mode = dst;
+    runtime = bun;
+    entry = "specs/dst_gdpr_dsar.ts";
+    coverage = strict;
+    seeds = 50;
+    steps = 60;
+}

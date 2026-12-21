@@ -1,0 +1,6 @@
+% Do not embed <script tags, javascript: URLs, or dangerouslySetInnerHTML/innerHTML sinks in Worker src/.
+%
+% The GDPR privacy notice must remain strictly zero-JS and XSS-safe.
+ts:expr(_, _, _, Text, File, Line),
+matchesRegex(File, "(^|/)src/"),
+matchesRegex(Text, "(?i)<script|dangerouslySetInnerHTML|\\binnerHTML\\b")
