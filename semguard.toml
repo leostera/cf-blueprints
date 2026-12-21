@@ -1,11 +1,14 @@
 # semguard: rules over this program's graph. See https://semguard.leostera.dev.
 
 [files]
+# Each directory under `blueprints/*` is a standalone, verbatim-copyable Worker project
+# with its own `semguard.toml`, verified individually by `bun run blueprints:check`.
 exclude = [
   "**/dist/**",
   "**/.cloudflare/**",
   "node_modules/**",
   "packages/cli/blueprints/**",
+  "blueprints/**",
 ]
 
 [rules]
