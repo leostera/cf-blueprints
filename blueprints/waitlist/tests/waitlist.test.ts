@@ -1,15 +1,29 @@
 import { env, SELF } from "cloudflare:test";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
+import { createMemoryKeystone } from "keystonedb/client";
 import { beforeEach, describe, expect, it } from "vitest";
-import type { AccessEnv } from "../src/access.js";
+import {
+  accessRefusalResponse,
+  checkOperatorAccess,
+  createAccessVerifier,
+  isCrossSiteWrite,
+  remoteAccessKeys,
+  type AccessEnv,
+} from "../src/access.js";
 import { handleOperatorHttpRequest } from "../src/http.js";
 import { resolvePolicyWithFlags } from "../src/policy.js";
 import {
+  hourBucketForMs,
   isPlainRecord,
+  parseTimestampMs,
   type FlagshipEvaluator,
+  type JsonValue,
+  type KeystoneTableLike,
+  type TupleKey,
   type WaitlistPolicy,
   type WaitlistServiceApi,
 } from "../src/types.js";
+import { createWaitlistEngine, WAITLIST_TABLE } from "../src/waitlist.js";
 
 const TEAM_DOMAIN = "acme.cloudflareaccess.com";
 const ACCESS_AUD = "a".repeat(64);
@@ -508,5 +522,312 @@ describe("Fail-closed operator HTTP surface (/admin/api/* and /mcp)", () => {
     const mcpStats = await callTool("waitlist_stats", { nowMs: nowMs + 70 });
     expect(isPlainRecord(mcpStats) && mcpStats["totalAdmitted"]).toBe(1);
     expect(isPlainRecord(mcpStats) && mcpStats["totalWaitlisted"]).toBe(0);
+
+    // Empty ?nowMs= query param must be rejected with 400 (not parsed as epoch 0)
+    const emptyNowRes = await handleOperatorHttpRequest(
+      new Request(`${LOOPBACK_ORIGIN}/admin/api/stats?nowMs=`, { headers: authHeaders }),
+      accessEnv,
+      engine,
+    );
+    expect(emptyNowRes.status).toBe(400);
+  });
+
+  it("fails closed with 503 access_keys_unavailable on JWKS outage and normalizes Sec-Fetch-Site", async () => {
+    const { accessEnv, signToken } = await createTestAccessFixture();
+    const validToken = await signToken({ email: OPERATOR_EMAIL });
+    const issuer = ["https:", "", TEAM_DOMAIN].join("/");
+
+    const failingVerifier = createAccessVerifier(
+      { issuer, audience: ACCESS_AUD },
+      remoteAccessKeys(
+        { issuer, audience: ACCESS_AUD },
+        { fetch: async () => new Response("down", { status: 503 }) },
+      ),
+      { keysDeadlineMs: 1 },
+    );
+
+    const decision = await checkOperatorAccess(
+      new Request(`${LOOPBACK_ORIGIN}/admin/api/stats`, {
+        headers: { "cf-access-jwt-assertion": validToken },
+      }),
+      accessEnv,
+      new Date(),
+      { verifier: failingVerifier },
+    );
+    expect(decision).toEqual({ allowed: false, refusal: "access_keys_unavailable" });
+    if (!decision.allowed) {
+      const response = accessRefusalResponse(decision.refusal);
+      expect(response.status).toBe(503);
+      expect(response.headers.get("retry-after")).toBe("5");
+    }
+
+    expect(
+      isCrossSiteWrite(
+        new Request(`${LOOPBACK_ORIGIN}/admin/api/promote`, {
+          method: "POST",
+          headers: { "sec-fetch-site": " Cross-Site " },
+        }),
+      ),
+    ).toBe(true);
+    expect(
+      isCrossSiteWrite(
+        new Request(`${LOOPBACK_ORIGIN}/admin/api/promote`, {
+          method: "POST",
+          headers: { "sec-fetch-site": "SAME-ORIGIN" },
+        }),
+      ),
+    ).toBe(false);
+  });
+});
+
+describe("Adversarial regression suite: fault healing, delete+resignup, lowered caps, same-ms FIFO", () => {
+  it("heals secondary indexes across mid-write transient failures and retries on all mutations", async () => {
+    const rawTable = createMemoryKeystone().open(WAITLIST_TABLE);
+    const baseMs = Date.UTC(2026, 7, 1, 10, 0, 0);
+    const bucket = hourBucketForMs(baseMs);
+    const policy: WaitlistPolicy = { signupsEnabled: true, totalCap: 10, hourlyCap: 10 };
+
+    // Deterministic fault injector: fails once when a matching (op, prefix) is hit.
+    let failPredicate: ((op: "put" | "rm", key: TupleKey) => boolean) | null = null;
+    const faultTable: KeystoneTableLike = {
+      get: (k) => rawTable.get(k),
+      count: (p) => rawTable.count(p),
+      scan: (p, opts) => rawTable.scan(p, opts),
+      async put(key: TupleKey, value: JsonValue) {
+        if (failPredicate !== null && failPredicate("put", key)) {
+          failPredicate = null;
+          throw new Error(`injected put fault on ${JSON.stringify(key)}`);
+        }
+        return rawTable.put(key, value);
+      },
+      async rm(key: TupleKey) {
+        if (failPredicate !== null && failPredicate("rm", key)) {
+          failPredicate = null;
+          throw new Error(`injected rm fault on ${JSON.stringify(key)}`);
+        }
+        return rawTable.rm(key);
+      },
+    };
+
+    const engine = createWaitlistEngine(faultTable, { envDefaults: policy });
+    const clean = createWaitlistEngine(rawTable, { envDefaults: policy });
+
+    const assertAllIndexesExact = async (expectedAdmitted: number, expectedWaitlisted: number, expectedHour: number) => {
+      const [rawLeads, rawAdm, rawWait, rawCreated, rawHour, stats] = await Promise.all([
+        rawTable.scan(["lead"], { limit: 100 }),
+        rawTable.scan(["by_status", "admitted"], { limit: 100 }),
+        rawTable.scan(["by_status", "waitlisted"], { limit: 100 }),
+        rawTable.scan(["by_created"], { limit: 100 }),
+        rawTable.scan(["hour", bucket], { limit: 100 }),
+        clean.getStats(baseMs),
+      ]);
+      expect(rawAdm.entries.length).toBe(expectedAdmitted);
+      expect(rawWait.entries.length).toBe(expectedWaitlisted);
+      expect(rawLeads.entries.length).toBe(expectedAdmitted + expectedWaitlisted);
+      expect(rawCreated.entries.length).toBe(expectedAdmitted + expectedWaitlisted);
+      expect(rawHour.entries.length).toBe(expectedHour);
+      expect(stats.totalAdmitted).toBe(expectedAdmitted);
+      expect(stats.totalWaitlisted).toBe(expectedWaitlisted);
+      expect(stats.currentHourAdmitted).toBe(expectedHour);
+    };
+
+    // 1. evaluateSignup (new admitted): fail mid-write on by_status/admitted, retry at later ms
+    failPredicate = (op, key) => op === "put" && key[0] === "by_status" && key[1] === "admitted";
+    await expect(
+      engine.evaluateSignup({ email: "a@example.com", nowMs: baseMs + 10 }),
+    ).rejects.toThrow(/injected put fault/);
+    const retryA = await engine.evaluateSignup({ email: "a@example.com", nowMs: baseMs + 25 });
+    expect(retryA.admitted).toBe(true);
+    expect(retryA.lead.createdAt).toBe(baseMs + 10);
+    await assertAllIndexesExact(1, 0, 1);
+
+    // 2. evaluateSignup (new waitlisted): fail mid-write on by_status/waitlisted, retry must STILL emit sendWaitlistEmail: true ONCE
+    await clean.setPolicy({ signupsEnabled: false });
+    failPredicate = (op, key) => op === "put" && key[0] === "by_status" && key[1] === "waitlisted";
+    await expect(
+      engine.evaluateSignup({ email: "b@example.com", nowMs: baseMs + 30 }),
+    ).rejects.toThrow(/injected put fault/);
+    const retryB = await engine.evaluateSignup({ email: "b@example.com", nowMs: baseMs + 40 });
+    expect(retryB.waitlisted).toBe(true);
+    expect(retryB.sendWaitlistEmail).toBe(true);
+    expect(retryB.lead.createdAt).toBe(baseMs + 30);
+    // Second call after returning sendWaitlistEmail: true must return false
+    const secondB = await engine.evaluateSignup({ email: "b@example.com", nowMs: baseMs + 45 });
+    expect(secondB.waitlisted).toBe(true);
+    expect(secondB.sendWaitlistEmail).toBe(false);
+    await assertAllIndexesExact(1, 1, 1);
+
+    // Add c@example.com to waitlist so we can verify promoteNext({ count: 1 }) never double-promotes
+    await clean.evaluateSignup({ email: "c@example.com", nowMs: baseMs + 50 });
+    await assertAllIndexesExact(1, 2, 1);
+
+    // 3. promoteNext({ count: 1, respectCaps: true }): fail on rm(by_status/waitlisted) after primary + admitted indexes succeeded
+    await clean.setPolicy({ signupsEnabled: true, totalCap: 2, hourlyCap: 2 });
+    failPredicate = (op, key) => op === "rm" && key[0] === "by_status" && key[1] === "waitlisted";
+    await expect(
+      engine.promoteNext({ count: 1, respectCaps: true, nowMs: baseMs + 60 }),
+    ).rejects.toThrow(/injected rm fault/);
+    const retryPromote = await engine.promoteNext({
+      count: 1,
+      respectCaps: true,
+      nowMs: baseMs + 70,
+    });
+    expect(retryPromote.promoted.map((l) => l.email)).toEqual(["b@example.com"]);
+    expect(retryPromote.promotedCount).toBe(1);
+    expect(retryPromote.totalAdmitted).toBe(2);
+    expect(retryPromote.remainingWaitlisted).toBe(1);
+    await assertAllIndexesExact(2, 1, 2);
+
+    // 4. admitEmails: fail on put(hour) for c@example.com, retry heals all indexes
+    failPredicate = (op, key) => op === "put" && key[0] === "hour";
+    await expect(engine.admitEmails(["c@example.com"], baseMs + 80)).rejects.toThrow(
+      /injected put fault/,
+    );
+    await engine.admitEmails(["c@example.com"], baseMs + 90);
+    await assertAllIndexesExact(3, 0, 3);
+
+    // 5. deleteLead: fail on rm(hour), then fail on rm(lead), retry leaves ZERO orphans
+    failPredicate = (op, key) => op === "rm" && key[0] === "hour";
+    await expect(engine.deleteLead("c@example.com")).rejects.toThrow(/injected rm fault/);
+    failPredicate = (op, key) => op === "rm" && key[0] === "lead";
+    await expect(engine.deleteLead("c@example.com")).rejects.toThrow(/injected rm fault/);
+    const deletedC = await engine.deleteLead("c@example.com");
+    expect(deletedC).toEqual({ deleted: true, email: "c@example.com" });
+    await assertAllIndexesExact(2, 0, 2);
+  });
+
+  it("handles GDPR delete + re-signup cleanly in both the same hour and a later hour", async () => {
+    const waitlist = getWaitlistRpc();
+    const hour1 = Date.UTC(2026, 7, 2, 10, 0, 0);
+    const hour2 = hour1 + 3_600_000;
+    await waitlist.setPolicy({ signupsEnabled: true, totalCap: 10, hourlyCap: 10 });
+
+    // Admit Carol in hour 1, delete in same hour 1, verify hour 1 count returns to 0
+    await waitlist.evaluateSignup({ email: "carol@example.com", nowMs: hour1 + 10 });
+    expect((await waitlist.getStats(hour1 + 20)).currentHourAdmitted).toBe(1);
+    await waitlist.deleteLead("carol@example.com");
+    const statsAfterSameHourDelete = await waitlist.getStats(hour1 + 30);
+    expect(statsAfterSameHourDelete.totalAdmitted).toBe(0);
+    expect(statsAfterSameHourDelete.currentHourAdmitted).toBe(0);
+
+    // Carol re-signs up in hour 1 -> fresh admission
+    const carolRe = await waitlist.evaluateSignup({ email: "carol@example.com", nowMs: hour1 + 40 });
+    expect(carolRe.admitted).toBe(true);
+    if (carolRe.admitted) {
+      expect(carolRe.alreadyAdmitted).toBe(false);
+    }
+    expect(carolRe.lead.attempts).toBe(1);
+
+    // Advance to hour 2, admit Eve in hour 2, then delete Carol (admitted in hour 1)
+    await waitlist.evaluateSignup({ email: "eve@example.com", nowMs: hour2 + 10 });
+    await waitlist.deleteLead("carol@example.com");
+
+    // Hour 2 count must still be 1 (Eve), while old hour 1 bucket must be 0 (Carol erased!)
+    const statsHour2 = await waitlist.getStats(hour2 + 20);
+    expect(statsHour2.totalAdmitted).toBe(1);
+    expect(statsHour2.currentHourAdmitted).toBe(1);
+    const statsOldHour1 = await waitlist.getStats(hour1 + 50);
+    expect(statsOldHour1.currentHourAdmitted).toBe(0);
+
+    // Carol re-signs up while signups are closed -> waitlisted fresh with sendWaitlistEmail: true
+    await waitlist.setPolicy({ signupsEnabled: false });
+    const carolClosed = await waitlist.evaluateSignup({
+      email: "carol@example.com",
+      nowMs: hour2 + 30,
+    });
+    expect(carolClosed.waitlisted).toBe(true);
+    expect(carolClosed.sendWaitlistEmail).toBe(true);
+    expect(carolClosed.lead.attempts).toBe(1);
+  });
+
+  it("preserves admitted monotonicity and blocks new/capped promotions when caps are lowered below admitted counts", async () => {
+    const waitlist = getWaitlistRpc();
+    const nowMs = Date.UTC(2026, 7, 3, 12, 0, 0);
+    await waitlist.setPolicy({ signupsEnabled: true, totalCap: 5, hourlyCap: 5 });
+
+    await waitlist.evaluateSignup({ email: "alice@example.com", nowMs: nowMs + 10 });
+    await waitlist.evaluateSignup({ email: "bob@example.com", nowMs: nowMs + 20 });
+
+    // Lower totalCap to 1 (below existing totalAdmitted = 2) and hourlyCap to 0
+    await waitlist.setPolicy({ signupsEnabled: true, totalCap: 1, hourlyCap: 0 });
+
+    // Already-admitted Alice stays admitted (monotonicity)
+    const aliceRetry = await waitlist.evaluateSignup({
+      email: "alice@example.com",
+      nowMs: nowMs + 30,
+    });
+    expect(aliceRetry.admitted).toBe(true);
+    if (aliceRetry.admitted) {
+      expect(aliceRetry.alreadyAdmitted).toBe(true);
+    }
+
+    // New lead Carol is blocked by lowered totalCap
+    const carol = await waitlist.evaluateSignup({
+      email: "carol@example.com",
+      nowMs: nowMs + 40,
+    });
+    expect(carol.waitlisted).toBe(true);
+    if (carol.waitlisted) {
+      expect(carol.reason).toBe("total_cap");
+    }
+
+    // promoteNext({ respectCaps: true }) respects lowered totalCap -> promotes 0
+    const promoteLowTotal = await waitlist.promoteNext({
+      count: 2,
+      respectCaps: true,
+      nowMs: nowMs + 50,
+    });
+    expect(promoteLowTotal.promotedCount).toBe(0);
+
+    // Raise totalCap above totalAdmitted, keep hourlyCap at 0 -> blocked by hourlyCap
+    await waitlist.setPolicy({ totalCap: 10, hourlyCap: 0 });
+    const dave = await waitlist.evaluateSignup({
+      email: "dave@example.com",
+      nowMs: nowMs + 60,
+    });
+    expect(dave.waitlisted).toBe(true);
+    if (dave.waitlisted) {
+      expect(dave.reason).toBe("hourly_cap");
+    }
+
+    const promoteZeroHourly = await waitlist.promoteNext({
+      count: 2,
+      respectCaps: true,
+      nowMs: nowMs + 70,
+    });
+    expect(promoteZeroHourly.promotedCount).toBe(0);
+  });
+
+  it("maintains deterministic FIFO tie-breaking between listLeads and promoteNext on identical millisecond timestamps", async () => {
+    const waitlist = getWaitlistRpc();
+    const sameMs = Date.UTC(2026, 7, 4, 15, 30, 0);
+    await waitlist.setPolicy({ signupsEnabled: false, totalCap: 10, hourlyCap: 10 });
+
+    // Sign up 3 leads at the EXACT SAME millisecond in reverse alphabetical order
+    await waitlist.evaluateSignup({ email: "zoe@example.com", nowMs: sameMs });
+    await waitlist.evaluateSignup({ email: "mid@example.com", nowMs: sameMs });
+    await waitlist.evaluateSignup({ email: "amy@example.com", nowMs: sameMs });
+
+    const listed = await waitlist.listLeads({ status: "waitlisted" });
+    const expectedOrder = ["amy@example.com", "mid@example.com", "zoe@example.com"];
+    expect(listed.map((l) => l.email)).toEqual(expectedOrder);
+
+    const p1 = await waitlist.promoteNext({ count: 1, nowMs: sameMs + 1 });
+    const p2 = await waitlist.promoteNext({ count: 1, nowMs: sameMs + 2 });
+    const p3 = await waitlist.promoteNext({ count: 1, nowMs: sameMs + 3 });
+    expect([
+      p1.promoted[0]?.email,
+      p2.promoted[0]?.email,
+      p3.promoted[0]?.email,
+    ]).toEqual(expectedOrder);
+  });
+
+  it("rejects out-of-range timestamps that would corrupt ISO hour buckets", () => {
+    expect(() => parseTimestampMs(-1)).toThrow(RangeError);
+    expect(() => parseTimestampMs(Number.NaN)).toThrow(RangeError);
+    expect(() => parseTimestampMs(Date.UTC(10000, 0, 1))).toThrow(RangeError);
+    expect(hourBucketForMs(parseTimestampMs(Date.UTC(9999, 11, 31, 23, 59, 59)))).toBe(
+      "9999-12-31T23",
+    );
   });
 });

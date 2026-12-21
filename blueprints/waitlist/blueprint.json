@@ -78,6 +78,7 @@
       "bun run typecheck",
       "bun run test",
       "bun run specs:check",
+      "bun run specs:prove",
       "bun run specs:test",
       "bun run semguard:check",
       "bun run build"

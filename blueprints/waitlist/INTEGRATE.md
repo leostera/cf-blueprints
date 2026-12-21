@@ -86,7 +86,9 @@ Operator endpoints:
 
 ```sh
 bun install
-bun run check
+bun run check        # runs typecheck, test, specs:check, specs:prove (Z3), specs:test (drive + DST), semguard:check
 bun run build
 bun run deploy
 ```
+
+You can also run unbounded inductive SMT proofs standalone with `bun run specs:prove`.

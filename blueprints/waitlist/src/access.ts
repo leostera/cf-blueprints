@@ -141,8 +141,11 @@ function isLoopbackRequest(request: Request): boolean {
 /** Rejects cross-site browser writes (Access cookies ride along on cross-site POST/DELETE). */
 export function isCrossSiteWrite(request: Request): boolean {
   if (request.method === "GET" || request.method === "HEAD") return false;
-  const site = request.headers.get("sec-fetch-site");
-  if (site !== null && site !== "same-origin" && site !== "none") return true;
+  const rawSite = request.headers.get("sec-fetch-site");
+  if (rawSite !== null) {
+    const site = rawSite.trim().toLowerCase();
+    if (site !== "same-origin" && site !== "none") return true;
+  }
   const origin = request.headers.get("origin");
   return origin !== null && origin !== new URL(request.url).origin;
 }
@@ -272,17 +275,27 @@ function verifiedEmailFromPayload(payload: JWTPayload): string | null {
   }
 }
 
+export interface CheckOperatorAccessOptions {
+  readonly verifier?: JwtVerifier;
+}
+
 /** Evaluates Cloudflare Access authentication & CSRF rules fail-closed before any route runs. */
 export async function checkOperatorAccess(
   request: Request,
   env: AccessEnv,
   now = new Date(),
+  options?: CheckOperatorAccessOptions,
 ): Promise<AccessDecision> {
   if (isRpcOnlyMode(env)) {
     return { allowed: false, refusal: "not_found" };
   }
 
-  const verifier = verifierForEnv(env, request);
+  const config = parseAccessConfig(env.ACCESS_TEAM_DOMAIN, env.ACCESS_AUD);
+  if (config === null) {
+    return { allowed: false, refusal: "access_not_configured" };
+  }
+
+  const verifier = options?.verifier ?? verifierForEnv(env, request);
   if (verifier === null) {
     return { allowed: false, refusal: "access_not_configured" };
   }

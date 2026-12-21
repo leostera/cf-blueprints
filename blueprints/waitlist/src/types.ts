@@ -147,6 +147,7 @@ const MAX_EMAIL_LENGTH = 254;
 const MAX_SOURCE_LENGTH = 64;
 const MAX_LIST_LIMIT = 1000;
 const DEFAULT_LIST_LIMIT = 200;
+const MAX_TIMESTAMP_MS = Date.UTC(9999, 11, 31, 23, 59, 59, 999);
 
 export function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -254,8 +255,10 @@ export function parsePromoteCount(raw: unknown): number {
 
 export function parseTimestampMs(raw: unknown): number {
   if (raw === undefined) return Date.now();
-  if (typeof raw !== "number" || !Number.isFinite(raw) || raw < 0) {
-    throw new RangeError("nowMs must be a non-negative finite epoch millisecond timestamp");
+  if (typeof raw !== "number" || !Number.isFinite(raw) || raw < 0 || raw > MAX_TIMESTAMP_MS) {
+    throw new RangeError(
+      "nowMs must be a finite epoch millisecond timestamp between 0 and 9999-12-31T23:59:59.999Z",
+    );
   }
   return Math.floor(raw);
 }

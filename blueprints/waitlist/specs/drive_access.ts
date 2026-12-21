@@ -10,7 +10,12 @@
 
 import { createInterface } from "node:readline";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
-import { checkOperatorAccess, type AccessEnv } from "../src/access.js";
+import {
+  checkOperatorAccess,
+  createAccessVerifier,
+  remoteAccessKeys,
+  type AccessEnv,
+} from "../src/access.js";
 import { isPlainRecord } from "../src/types.js";
 
 const TEAM_DOMAIN = "acme.cloudflareaccess.com";
@@ -22,7 +27,12 @@ const EVIL_ORIGIN = ["https:", "", "evil.example"].join("/");
 const SPOOFED_HEADER = ["Cf", "Access", "Authenticated", "User", "Email"].join("-");
 
 type AccessConfigState = "Unconfigured" | "Malformed" | "Valid";
-type JwtState = "Missing" | "InvalidOrExpired" | "ValidAllowed" | "ValidDisallowed";
+type JwtState =
+  | "Missing"
+  | "InvalidOrExpired"
+  | "KeysUnavailable"
+  | "ValidAllowed"
+  | "ValidDisallowed";
 type RequestKind = "SafeRead" | "SameOriginWrite" | "CrossSiteWrite";
 type HttpDecision = "Pending" | "Granted" | "Denied404" | "Denied503" | "Denied401" | "Denied403";
 
@@ -43,6 +53,17 @@ const TEST_JWKS = JSON.stringify({ keys: [publicJwk] });
 
 const issuer = `https://${TEAM_DOMAIN}`;
 const nowEpochSec = Math.floor(Date.now() / 1000);
+
+const failingKeysVerifier = createAccessVerifier(
+  { issuer, audience: AUD },
+  remoteAccessKeys(
+    { issuer, audience: AUD },
+    {
+      fetch: async () => new Response("upstream unavailable", { status: 503 }),
+    },
+  ),
+  { keysDeadlineMs: 1 },
+);
 
 const validAllowedJwt = await new SignJWT({ email: ALLOWED_EMAIL })
   .setProtectedHeader({ alg: "RS256", kid: "test-key-1" })
@@ -106,7 +127,7 @@ function buildEnv(config: AccessConfigState): AccessEnv {
 
 function buildRequest(s: SpecState): Request {
   const headers = new Headers();
-  if (s.jwt === "ValidAllowed") {
+  if (s.jwt === "ValidAllowed" || s.jwt === "KeysUnavailable") {
     headers.set("cf-access-jwt-assertion", validAllowedJwt);
   } else if (s.jwt === "ValidDisallowed") {
     headers.set("cf-access-jwt-assertion", validDisallowedJwt);
@@ -138,6 +159,7 @@ function parseJwtArg(raw: unknown): JwtState {
   if (
     raw === "Missing" ||
     raw === "InvalidOrExpired" ||
+    raw === "KeysUnavailable" ||
     raw === "ValidAllowed" ||
     raw === "ValidDisallowed"
   ) {
@@ -181,7 +203,12 @@ async function handleAction(rawAction: string, args: readonly unknown[]): Promis
       return state;
     }
     case "evaluate_access": {
-      const result = await checkOperatorAccess(buildRequest(state), buildEnv(state.config));
+      const result = await checkOperatorAccess(
+        buildRequest(state),
+        buildEnv(state.config),
+        new Date(),
+        state.jwt === "KeysUnavailable" ? { verifier: failingKeysVerifier } : undefined,
+      );
       let nextDecision: HttpDecision;
       if (result.allowed) {
         nextDecision = "Granted";

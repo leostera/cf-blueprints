@@ -68,6 +68,9 @@ export async function handleOperatorHttpRequest(
   try {
     if (path === "/admin/api/stats" && request.method === "GET") {
       const nowParam = url.searchParams.get("nowMs");
+      if (nowParam !== null && nowParam.trim().length === 0) {
+        throw new RangeError("nowMs query parameter must not be empty");
+      }
       const nowMs = nowParam === null ? undefined : parseTimestampMs(Number(nowParam));
       return jsonOk(await waitlist.getStats(nowMs));
     }

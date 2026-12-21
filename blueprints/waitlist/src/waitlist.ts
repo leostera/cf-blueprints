@@ -144,6 +144,50 @@ function checkAdmissionDenyReason(
   return null;
 }
 
+/**
+ * Reconciles all secondary index rows from an already-committed primary lead record.
+ *
+ * Ordering guarantees crash/retry safety without multi-shard transactions:
+ * - For `admitted` leads, all target index rows (`by_status/admitted`, `by_created`, `hour`)
+ *   are written BEFORE removing any stale `by_status/waitlisted` row. Until removal completes,
+ *   the waitlisted row acts as a durable pending-promotion marker that retries will heal.
+ * - For `waitlisted` leads, `by_status/waitlisted` and `by_created` are idempotently written.
+ */
+async function syncLeadIndexes(
+  table: KeystoneTableLike,
+  record: WaitlistLeadRecord,
+): Promise<void> {
+  if (record.status === "admitted") {
+    const puts: Promise<unknown>[] = [
+      table.put(statusIndexKey("admitted", record.createdAt, record.email), {
+        email: record.email,
+      }),
+      table.put(createdIndexKey(record.createdAt, record.email), {
+        email: record.email,
+      }),
+    ];
+    if (record.admittedAt !== null) {
+      puts.push(
+        table.put(hourKey(hourBucketForMs(record.admittedAt), record.email), {
+          admittedAt: record.admittedAt,
+        }),
+      );
+    }
+    await Promise.all(puts);
+    await table.rm(statusIndexKey("waitlisted", record.createdAt, record.email));
+    return;
+  }
+
+  await Promise.all([
+    table.put(statusIndexKey("waitlisted", record.createdAt, record.email), {
+      email: record.email,
+    }),
+    table.put(createdIndexKey(record.createdAt, record.email), {
+      email: record.email,
+    }),
+  ]);
+}
+
 export interface WaitlistEngineOptions {
   readonly envDefaults: WaitlistPolicy;
   readonly flags?: FlagshipEvaluator;
@@ -163,7 +207,6 @@ export function createWaitlistEngine(
   async function promoteLeadRecord(
     record: WaitlistLeadRecord,
     nowMs: number,
-    hourBucket: string,
   ): Promise<WaitlistLeadRecord> {
     const promoted: WaitlistLeadRecord = {
       ...record,
@@ -171,12 +214,8 @@ export function createWaitlistEngine(
       admittedAt: nowMs,
       updatedAt: nowMs,
     };
-    await Promise.all([
-      table.put(leadKey(record.email), toJsonLead(promoted)),
-      table.put(statusIndexKey("admitted", record.createdAt, record.email), { email: record.email }),
-      table.put(hourKey(hourBucket, record.email), { admittedAt: nowMs }),
-      table.rm(statusIndexKey("waitlisted", record.createdAt, record.email)),
-    ]);
+    await table.put(leadKey(record.email), toJsonLead(promoted));
+    await syncLeadIndexes(table, promoted);
     return promoted;
   }
 
@@ -191,6 +230,7 @@ export function createWaitlistEngine(
       const existing = await readLead(table, email);
 
       // Monotonicity invariant: once admitted, a lead is never downgraded to waitlisted.
+      // Always reconcile secondary indexes so retries after a mid-write crash heal cleanly.
       if (existing !== null && existing.status === "admitted") {
         const updated: WaitlistLeadRecord = {
           ...existing,
@@ -199,6 +239,7 @@ export function createWaitlistEngine(
           attempts: existing.attempts + 1,
         };
         await table.put(leadKey(email), toJsonLead(updated));
+        await syncLeadIndexes(table, updated);
         return {
           admitted: true,
           waitlisted: false,
@@ -225,18 +266,19 @@ export function createWaitlistEngine(
 
       if (denyReason !== null) {
         // Idempotent email flag: only true the very first time this lead is waitlisted.
+        // Commit primary record with existing waitlistEmailSentAt first, sync secondary indexes,
+        // and only stamp waitlistEmailSentAt after indexes succeed so a mid-write fault before
+        // returning never swallows the first email, and retries after returning never duplicate it.
         const alreadySent = existing !== null && existing.waitlistEmailSentAt !== null;
         const sendWaitlistEmail = !alreadySent;
-        const sentAt = alreadySent ? existing.waitlistEmailSentAt : nowMs;
 
-        const nextRecord: WaitlistLeadRecord =
+        const baseRecord: WaitlistLeadRecord =
           existing !== null
             ? {
                 ...existing,
                 metadata: mergedMetadata,
                 status: "waitlisted",
                 updatedAt: nowMs,
-                waitlistEmailSentAt: sentAt,
                 attempts: existing.attempts + 1,
               }
             : {
@@ -247,15 +289,19 @@ export function createWaitlistEngine(
                 createdAt,
                 updatedAt: nowMs,
                 admittedAt: null,
-                waitlistEmailSentAt: sentAt,
+                waitlistEmailSentAt: null,
                 attempts: 1,
               };
 
-        await Promise.all([
-          table.put(leadKey(email), toJsonLead(nextRecord)),
-          table.put(statusIndexKey("waitlisted", createdAt, email), { email }),
-          table.put(createdIndexKey(createdAt, email), { email }),
-        ]);
+        await table.put(leadKey(email), toJsonLead(baseRecord));
+        await syncLeadIndexes(table, baseRecord);
+
+        const nextRecord: WaitlistLeadRecord = sendWaitlistEmail
+          ? { ...baseRecord, waitlistEmailSentAt: nowMs }
+          : baseRecord;
+        if (sendWaitlistEmail) {
+          await table.put(leadKey(email), toJsonLead(nextRecord));
+        }
 
         return {
           admitted: false,
@@ -289,16 +335,8 @@ export function createWaitlistEngine(
               attempts: 1,
             };
 
-      const writes: Promise<unknown>[] = [
-        table.put(leadKey(email), toJsonLead(nextAdmitted)),
-        table.put(statusIndexKey("admitted", createdAt, email), { email }),
-        table.put(createdIndexKey(createdAt, email), { email }),
-        table.put(hourKey(hourBucket, email), { admittedAt: nowMs }),
-      ];
-      if (existing !== null && existing.status === "waitlisted") {
-        writes.push(table.rm(statusIndexKey("waitlisted", createdAt, email)));
-      }
-      await Promise.all(writes);
+      await table.put(leadKey(email), toJsonLead(nextAdmitted));
+      await syncLeadIndexes(table, nextAdmitted);
 
       return {
         admitted: true,
@@ -325,52 +363,157 @@ export function createWaitlistEngine(
         respectCaps ? table.count(["hour", hourBucket]) : Promise.resolve(undefined),
       ]);
 
-      let maxToPromote = requestedCount;
-      if (respectCaps && maxToPromote > 0 && policy !== undefined && hourRes !== undefined) {
-        if (!policy.signupsEnabled) {
-          maxToPromote = 0;
-        } else {
-          if (policy.totalCap >= 0) {
-            maxToPromote = Math.min(maxToPromote, Math.max(0, policy.totalCap - admittedRes.count));
-          }
-          if (policy.hourlyCap >= 0) {
-            maxToPromote = Math.min(maxToPromote, Math.max(0, policy.hourlyCap - hourRes.count));
-          }
-        }
-      }
+      const staleAdmitted: WaitlistLeadRecord[] = [];
+      const orphanWaitlistedKeys: TupleKey[] = [];
+      const waitlistedCandidates: WaitlistLeadRecord[] = [];
 
-      const toPromote: WaitlistLeadRecord[] = [];
-      if (maxToPromote > 0) {
+      if (requestedCount > 0) {
         // Scan FIFO oldest-first from ["by_status", "waitlisted", createdAt, email].
-        const scanLimit = Math.min(1000, Math.max(maxToPromote * 2, maxToPromote));
+        const scanLimit = Math.min(1000, Math.max(requestedCount * 2, requestedCount + 16));
         const page = await table.scan(["by_status", "waitlisted"], {
           limit: scanLimit,
           direction: "asc",
         });
 
-        const candidateEmails: string[] = [];
+        const candidateEntries: Array<{ readonly key: TupleKey; readonly email: string }> = [];
         for (const entry of page.entries) {
           const email = decodeIndexEmail(entry.value);
-          if (email !== null) candidateEmails.push(email);
+          if (email !== null) {
+            candidateEntries.push({ key: entry.key, email });
+          } else {
+            orphanWaitlistedKeys.push(entry.key);
+          }
         }
 
-        const leads = await Promise.all(candidateEmails.map((email) => readLead(table, email)));
-        for (const record of leads) {
-          if (toPromote.length >= maxToPromote) break;
-          if (record === null || record.status !== "waitlisted") continue;
-          toPromote.push(record);
+        const leads = await Promise.all(
+          candidateEntries.map((entry) => readLead(table, entry.email)),
+        );
+        for (let i = 0; i < leads.length; i += 1) {
+          const record = leads[i];
+          const entry = candidateEntries[i];
+          if (entry === undefined) continue;
+          if (record === null || record === undefined) {
+            orphanWaitlistedKeys.push(entry.key);
+          } else if (record.status === "admitted") {
+            // Interrupted prior promotion: primary record is already admitted, but its
+            // waitlisted index row was not removed yet. Heal and count toward requestedCount.
+            staleAdmitted.push(record);
+          } else {
+            waitlistedCandidates.push(record);
+          }
         }
       }
 
-      const promoted = await Promise.all(
-        toPromote.map((record) => promoteLeadRecord(record, nowMs, hourBucket)),
-      );
+      // Inspect current index presence of any stale-admitted leads BEFORE writes so
+      // cap calculations and returned counts stay exact without post-write reads.
+      let unindexedAdmittedCount = 0;
+      let unindexedHourCount = 0;
+      if (staleAdmitted.length > 0) {
+        const indexChecks = await Promise.all(
+          staleAdmitted.map(async (record) => {
+            const admittedIdx = await table.get(
+              statusIndexKey("admitted", record.createdAt, record.email),
+            );
+            const inCurrentHour =
+              record.admittedAt !== null && hourBucketForMs(record.admittedAt) === hourBucket;
+            const hourIdx = inCurrentHour
+              ? await table.get(hourKey(hourBucket, record.email))
+              : { found: true };
+            return {
+              missingAdmitted: !admittedIdx.found,
+              missingHour: inCurrentHour && !hourIdx.found,
+            };
+          }),
+        );
+        for (const check of indexChecks) {
+          if (check.missingAdmitted) unindexedAdmittedCount += 1;
+          if (check.missingHour) unindexedHourCount += 1;
+        }
+      }
 
+      const effectiveAdmitted = admittedRes.count + unindexedAdmittedCount;
+      const effectiveHour = (hourRes?.count ?? 0) + unindexedHourCount;
+      const healedPromoted = staleAdmitted.slice(0, requestedCount);
+
+      let remainingToPromote = Math.max(0, requestedCount - healedPromoted.length);
+      if (respectCaps && remainingToPromote > 0 && policy !== undefined) {
+        if (!policy.signupsEnabled) {
+          remainingToPromote = 0;
+        } else {
+          if (policy.totalCap >= 0) {
+            remainingToPromote = Math.min(
+              remainingToPromote,
+              Math.max(0, policy.totalCap - effectiveAdmitted),
+            );
+          }
+          if (policy.hourlyCap >= 0) {
+            remainingToPromote = Math.min(
+              remainingToPromote,
+              Math.max(0, policy.hourlyCap - effectiveHour),
+            );
+          }
+        }
+      }
+
+      const toPromote = waitlistedCandidates.slice(0, remainingToPromote);
+
+      // Promote newly selected leads & heal stale entries in crash-safe 3-phase order:
+      // 1. Primary records -> 2. Target secondary indexes -> 3. Remove waitlisted index rows.
+      const newlyPromoted: WaitlistLeadRecord[] = toPromote.map((record) => ({
+        ...record,
+        status: "admitted",
+        admittedAt: nowMs,
+        updatedAt: nowMs,
+      }));
+
+      if (newlyPromoted.length > 0) {
+        await Promise.all(
+          newlyPromoted.map((record) => table.put(leadKey(record.email), toJsonLead(record))),
+        );
+      }
+
+      const allToSync = [...staleAdmitted, ...newlyPromoted];
+      if (allToSync.length > 0) {
+        await Promise.all(
+          allToSync.map((record) => {
+            const puts: Promise<unknown>[] = [
+              table.put(statusIndexKey("admitted", record.createdAt, record.email), {
+                email: record.email,
+              }),
+              table.put(createdIndexKey(record.createdAt, record.email), {
+                email: record.email,
+              }),
+            ];
+            if (record.admittedAt !== null) {
+              puts.push(
+                table.put(hourKey(hourBucketForMs(record.admittedAt), record.email), {
+                  admittedAt: record.admittedAt,
+                }),
+              );
+            }
+            return Promise.all(puts);
+          }),
+        );
+      }
+
+      if (allToSync.length > 0 || orphanWaitlistedKeys.length > 0) {
+        await Promise.all([
+          ...allToSync.map((record) =>
+            table.rm(statusIndexKey("waitlisted", record.createdAt, record.email)),
+          ),
+          ...orphanWaitlistedKeys.map((key) => table.rm(key)),
+        ]);
+      }
+
+      const promoted = [...healedPromoted, ...newlyPromoted];
       return {
         promoted,
         promotedCount: promoted.length,
-        remainingWaitlisted: Math.max(0, waitlistedRes.count - promoted.length),
-        totalAdmitted: admittedRes.count + promoted.length,
+        remainingWaitlisted: Math.max(
+          0,
+          waitlistedRes.count - staleAdmitted.length - orphanWaitlistedKeys.length - newlyPromoted.length,
+        ),
+        totalAdmitted: effectiveAdmitted + newlyPromoted.length,
       };
     },
 
@@ -382,7 +525,6 @@ export function createWaitlistEngine(
         throw new RangeError("emails must be an array of strings");
       }
       const nowMs = parseTimestampMs(rawNowMs);
-      const hourBucket = hourBucketForMs(nowMs);
 
       const uniqueNormalized: string[] = [];
       const seen = new Set<string>();
@@ -407,8 +549,11 @@ export function createWaitlistEngine(
         uniqueNormalized.map(async (email): Promise<"admitted" | "already_admitted"> => {
           const existing = await readLead(table, email);
           if (existing !== null) {
-            if (existing.status === "admitted") return "already_admitted";
-            await promoteLeadRecord(existing, nowMs, hourBucket);
+            if (existing.status === "admitted") {
+              await syncLeadIndexes(table, existing);
+              return "already_admitted";
+            }
+            await promoteLeadRecord(existing, nowMs);
             return "admitted";
           }
 
@@ -423,12 +568,8 @@ export function createWaitlistEngine(
             waitlistEmailSentAt: null,
             attempts: 0,
           };
-          await Promise.all([
-            table.put(leadKey(email), toJsonLead(created)),
-            table.put(statusIndexKey("admitted", nowMs, email), { email }),
-            table.put(createdIndexKey(nowMs, email), { email }),
-            table.put(hourKey(hourBucket, email), { admittedAt: nowMs }),
-          ]);
+          await table.put(leadKey(email), toJsonLead(created));
+          await syncLeadIndexes(table, created);
           return "admitted";
         }),
       );
@@ -520,16 +661,19 @@ export function createWaitlistEngine(
         return { deleted: false, email };
       }
 
-      const deletes: Promise<unknown>[] = [
-        table.rm(leadKey(email)),
+      // Delete all secondary indexes BEFORE deleting the primary lead record so that
+      // if any deletion fails transiently, retrying deleteLead still finds the primary
+      // record and finishes erasing every index row with zero orphans.
+      const indexDeletes: Promise<unknown>[] = [
         table.rm(statusIndexKey("admitted", existing.createdAt, email)),
         table.rm(statusIndexKey("waitlisted", existing.createdAt, email)),
         table.rm(createdIndexKey(existing.createdAt, email)),
       ];
       if (existing.admittedAt !== null) {
-        deletes.push(table.rm(hourKey(hourBucketForMs(existing.admittedAt), email)));
+        indexDeletes.push(table.rm(hourKey(hourBucketForMs(existing.admittedAt), email)));
       }
-      await Promise.all(deletes);
+      await Promise.all(indexDeletes);
+      await table.rm(leadKey(email));
       return { deleted: true, email };
     },
 
