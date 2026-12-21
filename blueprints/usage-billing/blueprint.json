@@ -1,0 +1,81 @@
+{
+  "schemaVersion": 1,
+  "slug": "usage-billing",
+  "name": "Usage Billing",
+  "summary": "Integer credit ledger, two-phase reservations, Stripe checkout/webhooks, and Access-gated /mcp",
+  "description": "Self-hosted Cloudflare Worker usage billing and credit ledger backed by embedded KeystoneDB Durable Objects. Exposes a typed UsageBilling WorkerEntrypoint with 100% integer micro-USD/credit pricing, idempotent credit grants, two-phase reserve/commit/release settlements with automatic unused-credit refunds, monthly spending caps, pure fetch-based Stripe Checkout & Billing Portal sessions, WebCrypto HMAC-SHA256 deduplicated Stripe webhooks, GDPR account erasure, and an optional fail-closed Cloudflare Access-gated operator API & Streamable HTTP /mcp surface.",
+  "category": "billing",
+  "primitives": [
+    "workers",
+    "durable-objects-sqlite",
+    "service-bindings",
+    "cloudflare-access"
+  ],
+  "workerName": "usage-billing-worker",
+  "rpc": {
+    "bindingName": "BILLING",
+    "entrypoint": "UsageBilling",
+    "serviceType": "Service<UsageBilling>"
+  },
+  "env": [
+    {
+      "name": "STRIPE_SECRET_KEY",
+      "kind": "secret",
+      "required": false,
+      "description": "Stripe API secret key (sk_live_... or sk_test_...) used by createCheckoutSession and createPortalSession."
+    },
+    {
+      "name": "STRIPE_WEBHOOK_SECRET",
+      "kind": "secret",
+      "required": false,
+      "description": "Stripe webhook signing secret (whsec_...) enabling POST /webhooks/stripe with strict WebCrypto HMAC-SHA256 verification."
+    },
+    {
+      "name": "ACCESS_TEAM_DOMAIN",
+      "kind": "var",
+      "required": false,
+      "description": "Cloudflare Zero Trust team domain (<team>.cloudflareaccess.com) to enable /admin/api/* and /mcp."
+    },
+    {
+      "name": "ACCESS_AUD",
+      "kind": "var",
+      "required": false,
+      "description": "64-character lowercase hex AUD tag of the Cloudflare Access application protecting the operator surface."
+    },
+    {
+      "name": "ACCESS_ALLOWED_EMAILS",
+      "kind": "var",
+      "required": false,
+      "description": "Optional comma-separated allowlist of verified operator emails permitted on /admin/api/* and /mcp."
+    }
+  ],
+  "console": {
+    "supported": true,
+    "accessRequired": true,
+    "description": "Optional fail-closed operator HTTP API (/admin/api/*) and Streamable HTTP /mcp endpoint on a custom domain protected by Cloudflare Access JWT verification. Returns 404 when Access is not configured."
+  },
+  "integration": {
+    "file": "INTEGRATE.md",
+    "filesToCustomize": [
+      "cloudflare.config.ts",
+      "package.json"
+    ],
+    "steps": [
+      "Rename `WORKER_NAME` in `cloudflare.config.ts` (and `name` in `package.json`) to match your app's naming convention before first deploy.",
+      "Bind the UsageBilling entrypoint in your app Worker's `cloudflare.config.ts`: `BILLING: bindings.worker({ worker: \"<usage-billing-worker-name>\", exportName: \"UsageBilling\" })`.",
+      "Use two-phase reservations around metered jobs: call `reserveCredits(...)` before execution, `commitReservation({ accountId, reservationId, actualCredits })` on success (automatically refunding unused delta), or `releaseReservation(...)` on failure.",
+      "To accept Stripe Checkout / Portal and webhooks, configure `STRIPE_SECRET_KEY` and `STRIPE_WEBHOOK_SECRET` secrets and attach a custom domain for `POST /webhooks/stripe`.",
+      "Optionally configure Cloudflare Access (`ACCESS_TEAM_DOMAIN` + `ACCESS_AUD` + optional `ACCESS_ALLOWED_EMAILS`) on your custom domain to enable `/admin/api/*` and `/mcp`.",
+      "Keep `workersDev: false` and `previewUrls: false` in `cloudflare.config.ts`, then run `bun run check` and `bun run deploy`."
+    ],
+    "verify": [
+      "bun install",
+      "bun run typecheck",
+      "bun run test",
+      "bun run specs:check",
+      "bun run specs:test",
+      "bun run semguard:check",
+      "bun run build"
+    ]
+  }
+}

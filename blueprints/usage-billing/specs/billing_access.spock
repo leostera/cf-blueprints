@@ -1,0 +1,229 @@
+// Formal specification of Usage Billing fail-closed HTTP security gates:
+// 1. Operator routes (`/admin/api/*` and `/mcp`):
+//    - Unconfigured Access -> 404 (pure RPC-only mode).
+//    - Malformed Access config -> 503.
+//    - Missing/invalid/expired JWT -> 401 EVEN when spoofed email header is supplied.
+//    - Non-allowlisted email or cross-site mutation -> 403.
+//    - Granted iff Access config is Valid, JWT is ValidAllowed, and not CrossSiteWrite.
+// 2. Dedicated Stripe webhook route (`POST /webhooks/stripe`):
+//    - Disabled (`STRIPE_WEBHOOK_SECRET` unset) -> 404.
+//    - Enabled with missing/invalid/expired HMAC-SHA256 signature -> 400.
+//    - Accepted iff `STRIPE_WEBHOOK_SECRET` is configured AND HMAC signature is Valid.
+
+const FAIL_CLOSED_UNCONFIGURED: Bool;
+const REQUIRE_VERIFIED_JWT: Bool;
+const BLOCK_CROSS_SITE_WRITES: Bool;
+const REQUIRE_WEBHOOK_SECRET: Bool;
+const VERIFY_STRIPE_SIGNATURE: Bool;
+
+type RouteKind = | AdminRead | AdminSameOriginWrite | AdminCrossSiteWrite | StripeWebhook
+type AccessConfigState = | Unconfigured | Malformed | Valid
+type JwtState = | Missing | InvalidOrExpired | ValidAllowed | ValidDisallowed
+type WebhookConfigState = | Disabled | Enabled
+type StripeSigState = | SigMissing | SigInvalidOrExpired | SigValid
+type HttpDecision = | Pending | Granted | Denied400 | Denied401 | Denied403 | Denied404 | Denied503
+
+struct State {
+    route: RouteKind,
+    access_cfg: AccessConfigState,
+    jwt: JwtState,
+    spoofed_email_header: Bool,
+    webhook_cfg: WebhookConfigState,
+    stripe_sig: StripeSigState,
+    decision: HttpDecision,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            route: AdminRead,
+            access_cfg: Unconfigured,
+            jwt: Missing,
+            spoofed_email_header: false,
+            webhook_cfg: Disabled,
+            stripe_sig: SigMissing,
+            decision: Pending,
+        }
+    }
+
+    action set_env(
+        self,
+        next_access: AccessConfigState,
+        next_webhook: WebhookConfigState,
+    ) -> State {
+        Self {
+            ..self,
+            access_cfg: next_access,
+            webhook_cfg: next_webhook,
+            decision: Pending,
+        }
+    }
+
+    action set_admin_request(
+        self,
+        next_route: RouteKind,
+        next_jwt: JwtState,
+        spoofed: Bool,
+    ) -> State {
+        Self {
+            ..self,
+            route: next_route,
+            jwt: next_jwt,
+            spoofed_email_header: spoofed,
+            decision: Pending,
+        }
+    }
+
+    action set_webhook_request(self, next_sig: StripeSigState) -> State {
+        Self {
+            ..self,
+            route: StripeWebhook,
+            stripe_sig: next_sig,
+            decision: Pending,
+        }
+    }
+
+    action evaluate_http(self) -> State {
+        let next_decision = match self.route {
+            StripeWebhook => {
+                match self.webhook_cfg {
+                    Disabled => if REQUIRE_WEBHOOK_SECRET { Denied404 } else { Granted },
+                    Enabled => {
+                        match self.stripe_sig {
+                            SigValid => Granted,
+                            SigMissing => if VERIFY_STRIPE_SIGNATURE { Denied400 } else { Granted },
+                            SigInvalidOrExpired => if VERIFY_STRIPE_SIGNATURE { Denied400 } else { Granted },
+                        }
+                    }
+                }
+            },
+            _ => {
+                match self.access_cfg {
+                    Unconfigured => if FAIL_CLOSED_UNCONFIGURED { Denied404 } else { Granted },
+                    Malformed => Denied503,
+                    Valid => {
+                        let auth_ok = match self.jwt {
+                            ValidAllowed => true,
+                            ValidDisallowed => false,
+                            Missing => !REQUIRE_VERIFIED_JWT && self.spoofed_email_header,
+                            InvalidOrExpired => !REQUIRE_VERIFIED_JWT && self.spoofed_email_header,
+                        };
+                        if !auth_ok {
+                            match self.jwt {
+                                ValidDisallowed => Denied403,
+                                _ => Denied401,
+                            }
+                        } else if self.route == AdminCrossSiteWrite && BLOCK_CROSS_SITE_WRITES {
+                            Denied403
+                        } else {
+                            Granted
+                        }
+                    }
+                }
+            }
+        };
+        Self {
+            ..self,
+            decision: next_decision,
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.set_env(Unconfigured, Disabled),
+            self.set_env(Malformed, Disabled),
+            self.set_env(Valid, Disabled),
+            self.set_env(Unconfigured, Enabled),
+            self.set_env(Valid, Enabled),
+            self.set_admin_request(AdminRead, Missing, false),
+            self.set_admin_request(AdminRead, Missing, true),
+            self.set_admin_request(AdminSameOriginWrite, InvalidOrExpired, true),
+            self.set_admin_request(AdminRead, ValidDisallowed, true),
+            self.set_admin_request(AdminRead, ValidAllowed, false),
+            self.set_admin_request(AdminSameOriginWrite, ValidAllowed, false),
+            self.set_admin_request(AdminCrossSiteWrite, ValidAllowed, false),
+            self.set_webhook_request(SigMissing),
+            self.set_webhook_request(SigInvalidOrExpired),
+            self.set_webhook_request(SigValid),
+            self.evaluate_http(),
+        }
+    }
+
+    fn granted_only_when_strictly_authorized(self) -> Bool {
+        if self.decision == Granted {
+            if self.route == StripeWebhook {
+                self.webhook_cfg == Enabled && self.stripe_sig == SigValid
+            } else {
+                self.access_cfg == Valid
+                    && self.jwt == ValidAllowed
+                    && self.route != AdminCrossSiteWrite
+            }
+        } else {
+            true
+        }
+    }
+}
+
+model fixed {
+    const FAIL_CLOSED_UNCONFIGURED = true;
+    const REQUIRE_VERIFIED_JWT = true;
+    const BLOCK_CROSS_SITE_WRITES = true;
+    const REQUIRE_WEBHOOK_SECRET = true;
+    const VERIFY_STRIPE_SIGNATURE = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::granted_only_when_strictly_authorized];
+    inductive = [State::granted_only_when_strictly_authorized];
+    deadlock = false;
+}
+
+model bug_open_without_access_config {
+    ..fixed;
+    const FAIL_CLOSED_UNCONFIGURED = false;
+    expect = invariant(State::granted_only_when_strictly_authorized);
+}
+
+model bug_trusts_spoofed_email_header {
+    ..fixed;
+    const REQUIRE_VERIFIED_JWT = false;
+    expect = invariant(State::granted_only_when_strictly_authorized);
+}
+
+model bug_allows_cross_site_write {
+    ..fixed;
+    const BLOCK_CROSS_SITE_WRITES = false;
+    expect = invariant(State::granted_only_when_strictly_authorized);
+}
+
+model bug_skips_stripe_signature_check {
+    ..fixed;
+    const VERIFY_STRIPE_SIGNATURE = false;
+    expect = invariant(State::granted_only_when_strictly_authorized);
+}
+
+model bug_exposes_webhook_when_unconfigured {
+    ..fixed;
+    const REQUIRE_WEBHOOK_SECRET = false;
+    expect = invariant(State::granted_only_when_strictly_authorized);
+}
+
+test drive_access {
+    model = fixed;
+    mode = drive;
+    runtime = bun;
+    entry = "specs/drive_access.ts";
+    strategy = random;
+    coverage = strict;
+    seeds = 30;
+    steps = 50;
+}
+
+test dst_access {
+    model = fixed;
+    mode = dst;
+    runtime = bun;
+    entry = "specs/dst_access.ts";
+    coverage = strict;
+    seeds = 50;
+    steps = 60;
+}

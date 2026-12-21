@@ -1,0 +1,462 @@
+// Formal specification of Usage Billing credit ledger, two-phase reservations,
+// monthly spending caps, idempotent grants, and Stripe webhook deduplication:
+// 1. Balance bounds: balance >= reserved >= 0 always holds (no overdraw).
+// 2. Balance conservation & deduplication: account balance always equals the sum
+//    of immutable ledger entries; retried grants and retried Stripe webhooks
+//    NEVER double-credit an account.
+// 3. Monthly spending cap: committed monthly spend + active holds never allow a
+//    new reservation to exceed MONTHLY_CAP.
+// 4. Reservation finality: once a reservation is Committed or Released, it can
+//    NEVER be double-committed, double-refunded, committed after release,
+//    released after commit, or re-opened.
+// 5. Hold accounting: reserved credits always equal the exact sum of Open holds.
+
+const MONTHLY_CAP: Int;
+const DEDUP_GRANTS: Bool;
+const DEDUP_WEBHOOKS: Bool;
+const ENFORCE_FINALITY: Bool;
+const ENFORCE_MONTHLY_CAP: Bool;
+const CHECK_AVAILABLE: Bool;
+
+type ResStatus = | Absent | Open | Committed | Released
+type Credits = 0..=20;
+
+struct State {
+    balance: Credits,
+    reserved: Credits,
+    month_spent: Credits,
+    ledger_sum: Credits,
+    res_a: ResStatus,
+    res_b: ResStatus,
+    grant_k1_applied: Bool,
+    stripe_evt1_applied: Bool,
+    // Safety flags tracked across all reachable transitions.
+    double_credited: Bool,
+    cap_violated: Bool,
+    finality_violated: Bool,
+    overdrawn: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            balance: 0,
+            reserved: 0,
+            month_spent: 0,
+            ledger_sum: 0,
+            res_a: Absent,
+            res_b: Absent,
+            grant_k1_applied: false,
+            stripe_evt1_applied: false,
+            double_credited: false,
+            cap_violated: false,
+            finality_violated: false,
+            overdrawn: false,
+        }
+    }
+
+    // Idempotent credit grant (+5 credits, idempotencyKey = "grant-k1").
+    action grant_k1(self) -> State {
+        if self.grant_k1_applied {
+            if DEDUP_GRANTS {
+                self
+            } else {
+                let next_bal = if self.balance + 5 <= 20 { self.balance + 5 } else { 20 };
+                let next_sum = if self.ledger_sum + 5 <= 20 { self.ledger_sum + 5 } else { 20 };
+                Self {
+                    ..self,
+                    balance: next_bal,
+                    ledger_sum: next_sum,
+                    double_credited: true,
+                }
+            }
+        } else {
+            let next_bal = if self.balance + 5 <= 20 { self.balance + 5 } else { 20 };
+            let next_sum = if self.ledger_sum + 5 <= 20 { self.ledger_sum + 5 } else { 20 };
+            Self {
+                ..self,
+                balance: next_bal,
+                ledger_sum: next_sum,
+                grant_k1_applied: true,
+            }
+        }
+    }
+
+    // Verified Stripe webhook (+4 credits, eventId = "evt_dst_1"). Retries must never double-credit.
+    action webhook_evt1(self) -> State {
+        if self.stripe_evt1_applied {
+            if DEDUP_WEBHOOKS {
+                self
+            } else {
+                let next_bal = if self.balance + 4 <= 20 { self.balance + 4 } else { 20 };
+                let next_sum = if self.ledger_sum + 4 <= 20 { self.ledger_sum + 4 } else { 20 };
+                Self {
+                    ..self,
+                    balance: next_bal,
+                    ledger_sum: next_sum,
+                    double_credited: true,
+                }
+            }
+        } else {
+            let next_bal = if self.balance + 4 <= 20 { self.balance + 4 } else { 20 };
+            let next_sum = if self.ledger_sum + 4 <= 20 { self.ledger_sum + 4 } else { 20 };
+            Self {
+                ..self,
+                balance: next_bal,
+                ledger_sum: next_sum,
+                stripe_evt1_applied: true,
+            }
+        }
+    }
+
+    // Reserve 4 credits under reservationId "res-a".
+    action reserve_a(self) -> State {
+        match self.res_a {
+            Open => self,
+            Committed => if ENFORCE_FINALITY { self } else { Self { ..self, finality_violated: true } },
+            Released => if ENFORCE_FINALITY { self } else { Self { ..self, finality_violated: true } },
+            Absent => {
+                let avail_ok = self.balance >= self.reserved + 4;
+                let cap_ok = self.month_spent + self.reserved + 4 <= MONTHLY_CAP;
+                if avail_ok && cap_ok {
+                    Self {
+                        ..self,
+                        res_a: Open,
+                        reserved: self.reserved + 4,
+                    }
+                } else if !avail_ok && !CHECK_AVAILABLE {
+                    let next_res = if self.reserved + 4 <= 20 { self.reserved + 4 } else { 20 };
+                    Self {
+                        ..self,
+                        res_a: Open,
+                        reserved: next_res,
+                        overdrawn: true,
+                    }
+                } else if avail_ok && !cap_ok && !ENFORCE_MONTHLY_CAP {
+                    Self {
+                        ..self,
+                        res_a: Open,
+                        reserved: self.reserved + 4,
+                        cap_violated: true,
+                    }
+                } else {
+                    self
+                }
+            }
+        }
+    }
+
+    // Reserve 3 credits under reservationId "res-b".
+    action reserve_b(self) -> State {
+        match self.res_b {
+            Open => self,
+            Committed => if ENFORCE_FINALITY { self } else { Self { ..self, finality_violated: true } },
+            Released => if ENFORCE_FINALITY { self } else { Self { ..self, finality_violated: true } },
+            Absent => {
+                let avail_ok = self.balance >= self.reserved + 3;
+                let cap_ok = self.month_spent + self.reserved + 3 <= MONTHLY_CAP;
+                if avail_ok && cap_ok {
+                    Self {
+                        ..self,
+                        res_b: Open,
+                        reserved: self.reserved + 3,
+                    }
+                } else if !avail_ok && !CHECK_AVAILABLE {
+                    let next_res = if self.reserved + 3 <= 20 { self.reserved + 3 } else { 20 };
+                    Self {
+                        ..self,
+                        res_b: Open,
+                        reserved: next_res,
+                        overdrawn: true,
+                    }
+                } else if avail_ok && !cap_ok && !ENFORCE_MONTHLY_CAP {
+                    Self {
+                        ..self,
+                        res_b: Open,
+                        reserved: self.reserved + 3,
+                        cap_violated: true,
+                    }
+                } else {
+                    self
+                }
+            }
+        }
+    }
+
+    // Commit reservation "res-a" for full 4 credits (idempotent if already Committed, rejected if Released).
+    action commit_a_full(self) -> State {
+        require self.res_a != Absent;
+        match self.res_a {
+            Open => {
+                let next_bal = if self.balance >= 4 { self.balance - 4 } else { 0 };
+                let next_sum = if self.ledger_sum >= 4 { self.ledger_sum - 4 } else { 0 };
+                let next_res = if self.reserved >= 4 { self.reserved - 4 } else { 0 };
+                let next_spent = if self.month_spent + 4 <= 20 { self.month_spent + 4 } else { 20 };
+                Self {
+                    ..self,
+                    balance: next_bal,
+                    ledger_sum: next_sum,
+                    reserved: next_res,
+                    month_spent: next_spent,
+                    res_a: Committed,
+                }
+            },
+            Committed => {
+                if ENFORCE_FINALITY {
+                    self
+                } else {
+                    let next_bal = if self.balance >= 4 { self.balance - 4 } else { 0 };
+                    Self {
+                        ..self,
+                        balance: next_bal,
+                        finality_violated: true,
+                    }
+                }
+            },
+            Released => {
+                if ENFORCE_FINALITY {
+                    self
+                } else {
+                    Self {
+                        ..self,
+                        finality_violated: true,
+                    }
+                }
+            },
+            Absent => self,
+        }
+    }
+
+    // Partial commit of "res-a" for 2 credits (automatically refunds 2 unused credits).
+    action commit_a_partial(self) -> State {
+        require self.res_a == Open;
+        let next_bal = if self.balance >= 2 { self.balance - 2 } else { 0 };
+        let next_sum = if self.ledger_sum >= 2 { self.ledger_sum - 2 } else { 0 };
+        let next_res = if self.reserved >= 4 { self.reserved - 4 } else { 0 };
+        let next_spent = if self.month_spent + 2 <= 20 { self.month_spent + 2 } else { 20 };
+        Self {
+            ..self,
+            balance: next_bal,
+            ledger_sum: next_sum,
+            reserved: next_res,
+            month_spent: next_spent,
+            res_a: Committed,
+        }
+    }
+
+    // Release reservation "res-a" on job failure (idempotent if Released, rejected if Committed).
+    action release_a(self) -> State {
+        require self.res_a != Absent;
+        match self.res_a {
+            Open => {
+                let next_res = if self.reserved >= 4 { self.reserved - 4 } else { 0 };
+                Self {
+                    ..self,
+                    reserved: next_res,
+                    res_a: Released,
+                }
+            },
+            Released => self,
+            Committed => {
+                if ENFORCE_FINALITY {
+                    self
+                } else {
+                    Self {
+                        ..self,
+                        finality_violated: true,
+                    }
+                }
+            },
+            Absent => self,
+        }
+    }
+
+    // Commit reservation "res-b" for full 3 credits.
+    action commit_b_full(self) -> State {
+        require self.res_b != Absent;
+        match self.res_b {
+            Open => {
+                let next_bal = if self.balance >= 3 { self.balance - 3 } else { 0 };
+                let next_sum = if self.ledger_sum >= 3 { self.ledger_sum - 3 } else { 0 };
+                let next_res = if self.reserved >= 3 { self.reserved - 3 } else { 0 };
+                let next_spent = if self.month_spent + 3 <= 20 { self.month_spent + 3 } else { 20 };
+                Self {
+                    ..self,
+                    balance: next_bal,
+                    ledger_sum: next_sum,
+                    reserved: next_res,
+                    month_spent: next_spent,
+                    res_b: Committed,
+                }
+            },
+            Committed => {
+                if ENFORCE_FINALITY {
+                    self
+                } else {
+                    Self {
+                        ..self,
+                        finality_violated: true,
+                    }
+                }
+            },
+            Released => {
+                if ENFORCE_FINALITY {
+                    self
+                } else {
+                    Self {
+                        ..self,
+                        finality_violated: true,
+                    }
+                }
+            },
+            Absent => self,
+        }
+    }
+
+    // Release reservation "res-b" on job failure.
+    action release_b(self) -> State {
+        require self.res_b != Absent;
+        match self.res_b {
+            Open => {
+                let next_res = if self.reserved >= 3 { self.reserved - 3 } else { 0 };
+                Self {
+                    ..self,
+                    reserved: next_res,
+                    res_b: Released,
+                }
+            },
+            Released => self,
+            Committed => {
+                if ENFORCE_FINALITY {
+                    self
+                } else {
+                    Self {
+                        ..self,
+                        finality_violated: true,
+                    }
+                }
+            },
+            Absent => self,
+        }
+    }
+
+    // UTC month rollover: resets monthly spend bucket to 0.
+    action next_month(self) -> State {
+        require self.month_spent > 0;
+        Self {
+            ..self,
+            month_spent: 0,
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.grant_k1(),
+            self.webhook_evt1(),
+            self.reserve_a(),
+            self.reserve_b(),
+            self.commit_a_full(),
+            self.commit_a_partial(),
+            self.release_a(),
+            self.commit_b_full(),
+            self.release_b(),
+            self.next_month(),
+        }
+    }
+
+    fn balance_ge_reserved_ge_zero(self) -> Bool {
+        !self.overdrawn
+            && self.balance >= self.reserved
+            && self.reserved >= 0
+            && self.balance >= 0
+    }
+
+    fn balance_conserved(self) -> Bool {
+        !self.double_credited && self.balance == self.ledger_sum
+    }
+
+    fn monthly_cap_respected(self) -> Bool {
+        !self.cap_violated && self.month_spent <= MONTHLY_CAP
+    }
+
+    fn reservation_finality(self) -> Bool {
+        !self.finality_violated
+    }
+
+    fn reserved_matches_open_holds(self) -> Bool {
+        let expected_reserved =
+            (if self.res_a == Open { 4 } else { 0 })
+            + (if self.res_b == Open { 3 } else { 0 });
+        self.reserved == expected_reserved
+    }
+}
+
+model fixed {
+    const MONTHLY_CAP = 5;
+    const DEDUP_GRANTS = true;
+    const DEDUP_WEBHOOKS = true;
+    const ENFORCE_FINALITY = true;
+    const ENFORCE_MONTHLY_CAP = true;
+    const CHECK_AVAILABLE = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::balance_ge_reserved_ge_zero,
+        State::balance_conserved,
+        State::monthly_cap_respected,
+        State::reservation_finality,
+        State::reserved_matches_open_holds,
+    ];
+    deadlock = false;
+}
+
+model bug_duplicate_grant_credit {
+    ..fixed;
+    const DEDUP_GRANTS = false;
+    expect = invariant(State::balance_conserved);
+}
+
+model bug_duplicate_webhook_credit {
+    ..fixed;
+    const DEDUP_WEBHOOKS = false;
+    expect = invariant(State::balance_conserved);
+}
+
+model bug_double_commit_reservation {
+    ..fixed;
+    const ENFORCE_FINALITY = false;
+    expect = invariant(State::reservation_finality);
+}
+
+model bug_cap_bypass {
+    ..fixed;
+    const ENFORCE_MONTHLY_CAP = false;
+    expect = invariant(State::monthly_cap_respected);
+}
+
+model bug_overdraw_balance {
+    ..fixed;
+    const CHECK_AVAILABLE = false;
+    expect = invariant(State::balance_ge_reserved_ge_zero);
+}
+
+test drive_billing {
+    model = fixed;
+    mode = drive;
+    runtime = bun;
+    entry = "specs/drive_billing.ts";
+    strategy = random;
+    coverage = strict;
+    seeds = 30;
+    steps = 50;
+}
+
+test dst_billing {
+    model = fixed;
+    mode = dst;
+    runtime = bun;
+    entry = "specs/dst_billing.ts";
+    coverage = strict;
+    seeds = 50;
+    steps = 60;
+}

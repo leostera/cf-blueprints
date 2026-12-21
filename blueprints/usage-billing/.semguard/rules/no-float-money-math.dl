@@ -1,0 +1,14 @@
+% Forbid floating-point money math in billing and pricing modules.
+%
+% All credit, micro-USD, and USD-cent arithmetic in src/pricing.ts and src/billing.ts
+% must use exact safe integers or BigInt (never decimal float literals or parseFloat).
+
+ts:expr(_, _, "number", Value, File, Line),
+matchesRegex(File, "(^|/)src/(pricing|billing)\\.ts$"),
+matchesRegex(Value, "[.eE]");
+
+ts:expr(_, _, "call", "parseFloat", File, Line),
+matchesRegex(File, "(^|/)src/(pricing|billing)\\.ts$");
+
+ts:expr(_, _, "member", "parseFloat", File, Line),
+matchesRegex(File, "(^|/)src/(pricing|billing)\\.ts$")

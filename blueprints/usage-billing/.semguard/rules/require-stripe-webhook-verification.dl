@@ -1,0 +1,15 @@
+% Stripe webhook handlers in src/ must verify HMAC-SHA256 signatures.
+%
+% Any src/ module handling `/webhooks/stripe` or processing Stripe billing webhook events
+% (`checkout.session.completed` / `invoice.paid`) must invoke `verifyStripeWebhookSignature`.
+
+handles_stripe_webhook(File, Line) :-
+  ts:expr(_, _, "string", Value, File, Line),
+  matchesRegex(File, "(^|/)src/"),
+  matchesRegex(Value, "^(/webhooks/stripe|checkout\\.session\\.completed|invoice\\.paid)$").
+
+calls_stripe_signature_verify(File) :-
+  ts:expr(_, _, "call", "verifyStripeWebhookSignature", File, _).
+
+handles_stripe_webhook(File, Line),
+!calls_stripe_signature_verify(File)
