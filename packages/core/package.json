@@ -1,0 +1,35 @@
+{
+  "name": "@cf-blueprints/core",
+  "version": "0.1.0",
+  "license": "MIT",
+  "description": "Typed blueprint manifest schema, discovery, validation, verbatim copy-scaffolder, and agent integration formatter for cf-blueprints.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/leostera/cf-blueprints.git",
+    "directory": "packages/core"
+  },
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "build": "node --input-type=module -e \"import { rmSync } from 'node:fs'; rmSync('dist', { recursive: true, force: true })\" && tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "test": "bun test"
+  }
+}
