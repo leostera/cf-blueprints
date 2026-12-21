@@ -146,7 +146,10 @@ export async function handleBillingHttpRequest(
 
       if (parts.length === 2 && subroute === "summary" && request.method === "GET") {
         const nowParam = url.searchParams.get("nowMs");
-        const nowMs = nowParam === null ? undefined : parseTimestampMs(Number(nowParam));
+        const nowMs =
+          nowParam === null
+            ? undefined
+            : parseTimestampMs(/^\d+$/.test(nowParam.trim()) ? Number(nowParam.trim()) : Number.NaN);
         return jsonOk(
           await billing.getSummary({
             accountId,

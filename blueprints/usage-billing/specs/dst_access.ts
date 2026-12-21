@@ -2,8 +2,9 @@
  * Spock `mode = dst` deterministic simulation harness for `specs/billing_access.spock`.
  *
  * Drives the real `handleBillingHttpRequest` implementation under virtual clock progression
- * (`ctx.advance` / `ctx.now()`), testing real RS256 JWT verification, JWT expiry,
- * spoofed email header rejection, CSRF protection, and Stripe HMAC-SHA256 300s replay tolerance.
+ * (`ctx.advance` / `ctx.now()`), testing real RS256 JWT verification, JWT expiry, missing
+ * email claims, spoofed email header rejection, CSRF protection, `/mcp`, route isolation,
+ * and Stripe HMAC-SHA256 replay window (both expired >300s AND future >300s + malformed).
  */
 
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
@@ -21,11 +22,21 @@ const LOCAL_BASE = ["http:", "", "127.0.0.1"].join("/");
 const EVIL_ORIGIN = ["https:", "", "evil.example"].join("/");
 const SPOOFED_HEADER = ["Cf", "Access", "Authenticated", "User", "Email"].join("-");
 
-type RouteKind = "AdminRead" | "AdminSameOriginWrite" | "AdminCrossSiteWrite" | "StripeWebhook";
+type RouteKind =
+  | "AdminRead"
+  | "AdminSameOriginWrite"
+  | "AdminCrossSiteWrite"
+  | "AdminMcpSameOrigin"
+  | "StripeWebhook";
 type AccessConfigState = "Unconfigured" | "Malformed" | "Valid";
-type JwtState = "Missing" | "InvalidOrExpired" | "ValidAllowed" | "ValidDisallowed";
+type JwtState =
+  | "Missing"
+  | "InvalidOrExpired"
+  | "ValidMissingEmail"
+  | "ValidAllowed"
+  | "ValidDisallowed";
 type WebhookConfigState = "Disabled" | "Enabled";
-type StripeSigState = "SigMissing" | "SigInvalidOrExpired" | "SigValid";
+type StripeSigState = "SigMissing" | "SigInvalidOrExpired" | "SigFuture" | "SigValid";
 type HttpDecision =
   | "Pending"
   | "Granted"
@@ -109,6 +120,7 @@ function statusToDecision(status: number): HttpDecision {
 const ENV_CHOICES: ReadonlyArray<readonly [AccessConfigState, WebhookConfigState]> = [
   ["Unconfigured", "Disabled"],
   ["Malformed", "Disabled"],
+  ["Malformed", "Enabled"],
   ["Valid", "Disabled"],
   ["Unconfigured", "Enabled"],
   ["Valid", "Enabled"],
@@ -118,15 +130,18 @@ const ADMIN_REQ_CHOICES: ReadonlyArray<readonly [RouteKind, JwtState, boolean]> 
   ["AdminRead", "Missing", false],
   ["AdminRead", "Missing", true],
   ["AdminSameOriginWrite", "InvalidOrExpired", true],
+  ["AdminRead", "ValidMissingEmail", true],
   ["AdminRead", "ValidDisallowed", true],
   ["AdminRead", "ValidAllowed", false],
   ["AdminSameOriginWrite", "ValidAllowed", false],
+  ["AdminMcpSameOrigin", "ValidAllowed", false],
   ["AdminCrossSiteWrite", "ValidAllowed", false],
 ];
 
 const WEBHOOK_SIG_CHOICES: readonly StripeSigState[] = [
   "SigMissing",
   "SigInvalidOrExpired",
+  "SigFuture",
   "SigValid",
 ];
 
@@ -148,14 +163,20 @@ export async function run(ctx: DstContext): Promise<void> {
   };
   ctx.init(state);
 
-  const signJwt = async (email: string, nowSec: number, expOffsetSec: number): Promise<string> =>
-    new SignJWT({ email })
+  const signJwt = async (
+    email: string | undefined,
+    nowSec: number,
+    expOffsetSec: number,
+  ): Promise<string> => {
+    const claims: Record<string, unknown> = email === undefined ? {} : { email };
+    return new SignJWT(claims)
       .setProtectedHeader({ alg: "RS256", kid: "billing-dst-kid" })
       .setIssuer(issuer)
       .setAudience(AUD)
       .setIssuedAt(nowSec - 30)
       .setExpirationTime(nowSec + expOffsetSec)
       .sign(privateKey);
+  };
 
   for (let stepIdx = 0; stepIdx < ctx.steps; stepIdx += 1) {
     ctx.advance(1_000 + ctx.int(60_000));
@@ -203,6 +224,7 @@ export async function run(ctx: DstContext): Promise<void> {
           type: "checkout.session.completed",
           data: {
             object: {
+              payment_status: "paid",
               client_reference_id: "acct_1",
               metadata: { account_id: "acct_1", credits: "5" },
             },
@@ -219,21 +241,34 @@ export async function run(ctx: DstContext): Promise<void> {
             nowSec + jitterSec,
           );
           headers.set("stripe-signature", sig);
+        } else if (state.stripe_sig === "SigFuture") {
+          // Future timestamp beyond +300s replay window.
+          // semguard: -typescript/no-await-in-loop -- deterministic DST step loop executes actions sequentially
+          const futureSig = await computeStripeWebhookSignature(
+            rawBody,
+            WEBHOOK_SECRET,
+            nowSec + 301 + ctx.int(600),
+          );
+          headers.set("stripe-signature", futureSig);
         } else if (state.stripe_sig === "SigInvalidOrExpired") {
-          if (ctx.chance(50)) {
+          const mode = ctx.int(3);
+          if (mode === 0) {
             // Replay-expired signature (> 300s old).
             // semguard: -typescript/no-await-in-loop -- deterministic DST step loop executes actions sequentially
             const stale = await computeStripeWebhookSignature(
               rawBody,
               WEBHOOK_SECRET,
-              nowSec - 400 - ctx.int(600),
+              nowSec - 301 - ctx.int(600),
             );
             headers.set("stripe-signature", stale);
-          } else {
+          } else if (mode === 1) {
             // Tampered signature with wrong secret.
             // semguard: -typescript/no-await-in-loop -- deterministic DST step loop executes actions sequentially
             const bad = await computeStripeWebhookSignature(rawBody, "whsec_wrong", nowSec);
             headers.set("stripe-signature", bad);
+          } else {
+            // Malformed header (duplicate t=, non-hex v1, etc.).
+            headers.set("stripe-signature", `t=${nowSec},t=${nowSec},v1=not-hex`);
           }
         }
         req = new Request(`${LOCAL_BASE}/webhooks/stripe`, {
@@ -252,6 +287,9 @@ export async function run(ctx: DstContext): Promise<void> {
         } else if (state.jwt === "ValidDisallowed") {
           // semguard: -typescript/no-await-in-loop -- deterministic DST step loop executes actions sequentially
           headers.set("cf-access-jwt-assertion", await signJwt(DISALLOWED_EMAIL, nowSec, 3600));
+        } else if (state.jwt === "ValidMissingEmail") {
+          // semguard: -typescript/no-await-in-loop -- deterministic DST step loop executes actions sequentially
+          headers.set("cf-access-jwt-assertion", await signJwt(undefined, nowSec, 3600));
         } else if (state.jwt === "InvalidOrExpired") {
           // semguard: -typescript/no-await-in-loop -- deterministic DST step loop executes actions sequentially
           headers.set("cf-access-jwt-assertion", await signJwt(ALLOWED_EMAIL, nowSec, -120));
@@ -261,6 +299,15 @@ export async function run(ctx: DstContext): Promise<void> {
           req = new Request(`${LOCAL_BASE}/admin/api/accounts/acct_1/summary`, {
             method: "GET",
             headers,
+          });
+        } else if (state.route === "AdminMcpSameOrigin") {
+          headers.set("content-type", "application/json");
+          headers.set("sec-fetch-site", "same-origin");
+          headers.set("origin", LOCAL_BASE);
+          req = new Request(`${LOCAL_BASE}/mcp`, {
+            method: "POST",
+            headers,
+            body: JSON.stringify({ jsonrpc: "2.0", id: stepIdx, method: "tools/list" }),
           });
         } else {
           headers.set("content-type", "application/json");

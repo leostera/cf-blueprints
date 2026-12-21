@@ -141,7 +141,8 @@ function isLoopbackRequest(request: Request): boolean {
 /** Rejects cross-site browser writes (Access cookies ride along on cross-site POST/PATCH/DELETE). */
 export function isCrossSiteWrite(request: Request): boolean {
   if (request.method === "GET" || request.method === "HEAD") return false;
-  const site = request.headers.get("sec-fetch-site");
+  const rawSite = request.headers.get("sec-fetch-site");
+  const site = rawSite === null ? null : rawSite.trim().toLowerCase();
   if (site !== null && site !== "same-origin" && site !== "none") return true;
   const origin = request.headers.get("origin");
   return origin !== null && origin !== new URL(request.url).origin;

@@ -265,7 +265,7 @@ export async function verifyStripeWebhookSignature(
   webhookSecret: string,
   options?: { readonly toleranceSec?: number; readonly nowMs?: number },
 ): Promise<boolean> {
-  if (sigHeader === null || sigHeader.length === 0 || webhookSecret.length === 0) {
+  if (sigHeader === null || sigHeader.length === 0 || webhookSecret.trim().length === 0) {
     return false;
   }
 
@@ -285,6 +285,7 @@ export async function verifyStripeWebhookSignature(
       if (!Number.isSafeInteger(parsed)) return false;
       timestamp = parsed;
     } else if (key === "v1") {
+      if (v1Signatures.length >= 16) return false;
       v1Signatures.push(val.toLowerCase());
     }
   }
@@ -293,7 +294,9 @@ export async function verifyStripeWebhookSignature(
 
   const toleranceSec = options?.toleranceSec ?? DEFAULT_WEBHOOK_TOLERANCE_SEC;
   if (!Number.isSafeInteger(toleranceSec) || toleranceSec < 0) return false;
-  const nowSec = Math.floor((options?.nowMs ?? Date.now()) / 1000);
+  const nowMs = options?.nowMs ?? Date.now();
+  if (!Number.isSafeInteger(nowMs) || nowMs < 0) return false;
+  const nowSec = Math.floor(nowMs / 1000);
   if (Math.abs(nowSec - timestamp) > toleranceSec) {
     return false;
   }

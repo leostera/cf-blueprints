@@ -14,8 +14,14 @@ import {
   getBillingPlan,
   microUsdToCents,
 } from "../src/pricing.js";
-import { computeStripeWebhookSignature } from "../src/stripe.js";
-import { isPlainRecord, type UsageBillingServiceApi } from "../src/types.js";
+import { computeStripeWebhookSignature, verifyStripeWebhookSignature } from "../src/stripe.js";
+import {
+  isPlainRecord,
+  type JsonValue,
+  type KeystoneTableLike,
+  type TupleKey,
+  type UsageBillingServiceApi,
+} from "../src/types.js";
 
 const TEAM_DOMAIN = "acme.cloudflareaccess.com";
 const ACCESS_AUD = "a".repeat(64);
@@ -39,6 +45,9 @@ const TEST_ACCOUNTS = [
   "acct_http",
   "acct_mcp",
   "acct_gdpr",
+  "acct_adv_res",
+  "acct_adv_stripe",
+  "acct_adv_stripe_other",
 ] as const;
 
 async function createTestAccessFixture() {
@@ -800,5 +809,556 @@ describe("HTTP surface: POST /webhooks/stripe & fail-closed Access /admin/api/* 
 
     const mcpLedger = await callTool("billing_ledger", { accountId: "acct_mcp", limit: 10 });
     expect(isPlainRecord(mcpLedger) && mcpLedger["count"]).toBe(1);
+  });
+});
+
+describe("Adversarial regression suite: mid-write faults, reservation boundaries, cap lowering, & Stripe orderings", () => {
+  function failOnNthPut(inner: KeystoneTableLike, failAtPut: number): KeystoneTableLike {
+    let putCount = 0;
+    const statsFn = inner.stats;
+    return {
+      get: (key: TupleKey) => inner.get(key),
+      put: async (key: TupleKey, value: JsonValue) => {
+        putCount += 1;
+        if (putCount === failAtPut) {
+          throw new Error(`injected mid-write fault at put #${failAtPut}`);
+        }
+        return inner.put(key, value);
+      },
+      rm: (key: TupleKey) => inner.rm(key),
+      count: (prefix: TupleKey) => inner.count(prefix),
+      scan: (prefix: TupleKey, options) => inner.scan(prefix, options),
+      ...(statsFn !== undefined ? { stats: () => statsFn.call(inner) } : {}),
+    };
+  }
+
+  it("recovers cleanly from deterministic mid-write transient faults across every mutating operation without double-credit, double-debit, or wedged holds", async () => {
+    const baseMs = Date.UTC(2026, 7, 1, 12, 0, 0);
+
+    // Exhaustively fail at every put position (1..5) for grant -> reserve -> commit -> release -> webhook.
+    for (const failAtPut of [1, 2, 3, 4, 5]) {
+      const rawTable = createMemoryKeystone().open(BILLING_TABLE);
+      const clean = createUsageBillingEngine(rawTable);
+
+      // 1. grantCredits mid-write fault + retry
+      const faultyGrant = createUsageBillingEngine(failOnNthPut(rawTable, failAtPut));
+      try {
+        // semguard: -typescript/no-await-in-loop -- deterministic fault-position matrix test
+        await faultyGrant.grantCredits({
+          accountId: "acct_fault",
+          credits: 100,
+          reason: "fault-grant",
+          idempotencyKey: "k_fault_grant",
+          nowMs: baseMs,
+        });
+      } catch {
+        // Expected on failAtPut <= 4
+      }
+      // semguard: -typescript/no-await-in-loop -- deterministic fault-position matrix test
+      await clean.grantCredits({
+        accountId: "acct_fault",
+        credits: 100,
+        reason: "fault-grant",
+        idempotencyKey: "k_fault_grant",
+        nowMs: baseMs + 10,
+      });
+      // semguard: -typescript/no-await-in-loop -- deterministic fault-position matrix test
+      const afterGrant = await clean.getSummary({ accountId: "acct_fault", nowMs: baseMs + 20 });
+      // semguard: -typescript/no-await-in-loop -- deterministic fault-position matrix test
+      const ledgerAfterGrant = await clean.listLedger({ accountId: "acct_fault", order: "asc" });
+      expect(afterGrant.balanceCredits).toBe(100);
+      expect(ledgerAfterGrant).toHaveLength(1);
+      expect(ledgerAfterGrant.reduce((s, e) => s + e.deltaCredits, 0)).toBe(100);
+
+      // 2. reserveCredits mid-write fault + retry
+      const faultyReserve = createUsageBillingEngine(failOnNthPut(rawTable, failAtPut));
+      try {
+        // semguard: -typescript/no-await-in-loop -- deterministic fault-position matrix test
+        await faultyReserve.reserveCredits({
+          accountId: "acct_fault",
+          credits: 40,
+          reservationId: "res_fault_1",
+          nowMs: baseMs + 30,
+        });
+      } catch {
+        // Expected on failAtPut <= 3
+      }
+      // semguard: -typescript/no-await-in-loop -- deterministic fault-position matrix test
+      const resRetry = await clean.reserveCredits({
+        accountId: "acct_fault",
+        credits: 40,
+        reservationId: "res_fault_1",
+        nowMs: baseMs + 40,
+      });
+      expect(resRetry.ok).toBe(true);
+      expect(resRetry.reservedCredits).toBe(40);
+      expect(resRetry.availableCredits).toBe(60);
+
+      // 3. commitReservation mid-write fault + retry
+      const faultyCommit = createUsageBillingEngine(failOnNthPut(rawTable, failAtPut));
+      try {
+        // semguard: -typescript/no-await-in-loop -- deterministic fault-position matrix test
+        await faultyCommit.commitReservation({
+          accountId: "acct_fault",
+          reservationId: "res_fault_1",
+          actualCredits: 25,
+          nowMs: baseMs + 50,
+        });
+      } catch {
+        // Expected on failAtPut <= 5
+      }
+      // semguard: -typescript/no-await-in-loop -- deterministic fault-position matrix test
+      const commitRetry = await clean.commitReservation({
+        accountId: "acct_fault",
+        reservationId: "res_fault_1",
+        actualCredits: 25,
+        nowMs: baseMs + 60,
+      });
+      expect(commitRetry.ok).toBe(true);
+      if (commitRetry.ok) {
+        expect(commitRetry.balanceCredits).toBe(75);
+        expect(commitRetry.reservedCredits).toBe(0);
+      }
+      // semguard: -typescript/no-await-in-loop -- deterministic fault-position matrix test
+      const afterCommit = await clean.getSummary({ accountId: "acct_fault", nowMs: baseMs + 70 });
+      // semguard: -typescript/no-await-in-loop -- deterministic fault-position matrix test
+      const ledgerAfterCommit = await clean.listLedger({ accountId: "acct_fault", order: "asc" });
+      expect(afterCommit.balanceCredits).toBe(75);
+      expect(afterCommit.reservedCredits).toBe(0);
+      expect(afterCommit.monthlySpentCredits).toBe(25);
+      expect(ledgerAfterCommit).toHaveLength(2);
+      expect(ledgerAfterCommit.reduce((s, e) => s + e.deltaCredits, 0)).toBe(75);
+
+      // 4. releaseReservation mid-write fault + retry (with a second open hold intact!)
+      // semguard: -typescript/no-await-in-loop -- deterministic fault-position matrix test
+      await clean.reserveCredits({
+        accountId: "acct_fault",
+        credits: 20,
+        reservationId: "res_fault_keep",
+        nowMs: baseMs + 80,
+      });
+      // semguard: -typescript/no-await-in-loop -- deterministic fault-position matrix test
+      await clean.reserveCredits({
+        accountId: "acct_fault",
+        credits: 30,
+        reservationId: "res_fault_rel",
+        nowMs: baseMs + 85,
+      });
+      const faultyRelease = createUsageBillingEngine(failOnNthPut(rawTable, failAtPut));
+      try {
+        // semguard: -typescript/no-await-in-loop -- deterministic fault-position matrix test
+        await faultyRelease.releaseReservation({
+          accountId: "acct_fault",
+          reservationId: "res_fault_rel",
+          nowMs: baseMs + 90,
+        });
+      } catch {
+        // Expected on failAtPut <= 3
+      }
+      // semguard: -typescript/no-await-in-loop -- deterministic fault-position matrix test
+      const relRetry = await clean.releaseReservation({
+        accountId: "acct_fault",
+        reservationId: "res_fault_rel",
+        nowMs: baseMs + 95,
+      });
+      expect(relRetry.ok).toBe(true);
+      if (relRetry.ok) {
+        // Must preserve res_fault_keep's 20-credit hold exactly (no double release!)
+        expect(relRetry.reservedCredits).toBe(20);
+      }
+
+      // 5. processStripeWebhook mid-write fault + retry
+      const whPayload = JSON.stringify({
+        id: `evt_fault_${failAtPut}`,
+        type: "checkout.session.completed",
+        data: {
+          object: {
+            payment_status: "paid",
+            customer: "cus_fault_1",
+            client_reference_id: "acct_fault",
+            metadata: { account_id: "acct_fault", credits: "50" },
+          },
+        },
+      });
+      // semguard: -typescript/no-await-in-loop -- deterministic fault-position matrix test
+      const whSig = await computeStripeWebhookSignature(
+        whPayload,
+        WEBHOOK_SECRET,
+        Math.floor((baseMs + 100) / 1000),
+      );
+      const faultyWh = createUsageBillingEngine(failOnNthPut(rawTable, failAtPut));
+      try {
+        // semguard: -typescript/no-await-in-loop -- deterministic fault-position matrix test
+        await faultyWh.processStripeWebhook({
+          rawBody: whPayload,
+          signatureHeader: whSig,
+          webhookSecret: WEBHOOK_SECRET,
+          nowMs: baseMs + 100,
+        });
+      } catch {
+        // Expected on failAtPut <= 5
+      }
+      // semguard: -typescript/no-await-in-loop -- deterministic fault-position matrix test
+      const whRetry = await clean.processStripeWebhook({
+        rawBody: whPayload,
+        signatureHeader: whSig,
+        webhookSecret: WEBHOOK_SECRET,
+        nowMs: baseMs + 110,
+      });
+      expect(whRetry.ok).toBe(true);
+      // semguard: -typescript/no-await-in-loop -- deterministic fault-position matrix test
+      const finalSummary = await clean.getSummary({ accountId: "acct_fault", nowMs: baseMs + 120 });
+      // semguard: -typescript/no-await-in-loop -- deterministic fault-position matrix test
+      const finalLedger = await clean.listLedger({ accountId: "acct_fault", order: "asc" });
+      expect(finalSummary.balanceCredits).toBe(125);
+      expect(finalSummary.reservedCredits).toBe(20);
+      expect(finalLedger).toHaveLength(3);
+      expect(finalLedger.reduce((s, e) => s + e.deltaCredits, 0)).toBe(125);
+    }
+  });
+
+  it("blocks two-phase reservation boundary attacks, backdated commits, and handles dynamic cap lowering + month rollover", async () => {
+    const billing = getBillingRpc();
+    const month1Ms = Date.UTC(2026, 6, 15, 10, 0, 0);
+    const month2Ms = Date.UTC(2026, 7, 2, 10, 0, 0);
+
+    await billing.grantCredits({
+      accountId: "acct_adv_res",
+      credits: 100,
+      reason: "seed",
+      idempotencyKey: "adv_seed_1",
+      nowMs: month1Ms,
+    });
+    await billing.setLimits({
+      accountId: "acct_adv_res",
+      monthlyCapCredits: 10,
+      nowMs: month1Ms + 10,
+    });
+
+    // Reserve 8 in Month 1
+    const r1 = await billing.reserveCredits({
+      accountId: "acct_adv_res",
+      credits: 8,
+      reservationId: "adv_res_1",
+      nowMs: month1Ms + 20,
+    });
+    expect(r1.ok).toBe(true);
+
+    // Retrying same open reservationId with different amount throws RangeError
+    await expect(
+      billing.reserveCredits({
+        accountId: "acct_adv_res",
+        credits: 5,
+        reservationId: "adv_res_1",
+        nowMs: month1Ms + 25,
+      }),
+    ).rejects.toThrow(/already exists/);
+
+    // actualCredits > reserved throws RangeError
+    await expect(
+      billing.commitReservation({
+        accountId: "acct_adv_res",
+        reservationId: "adv_res_1",
+        actualCredits: 9,
+        nowMs: month1Ms + 30,
+      }),
+    ).rejects.toThrow(/cannot exceed/);
+
+    // actualCredits < 0 throws RangeError
+    await expect(
+      billing.commitReservation({
+        accountId: "acct_adv_res",
+        reservationId: "adv_res_1",
+        actualCredits: -1,
+        nowMs: month1Ms + 35,
+      }),
+    ).rejects.toThrow(RangeError);
+
+    // Lower cap below open hold (cap = 3 while reserved = 8)
+    await billing.setLimits({
+      accountId: "acct_adv_res",
+      monthlyCapCredits: 3,
+      nowMs: month1Ms + 40,
+    });
+
+    // Any new reservation is blocked by lowered cap
+    const blocked = await billing.reserveCredits({
+      accountId: "acct_adv_res",
+      credits: 1,
+      reservationId: "adv_res_blocked",
+      nowMs: month1Ms + 45,
+    });
+    expect(blocked.ok).toBe(false);
+    if (!blocked.ok) {
+      expect(blocked.reason).toBe("monthly_cap_exceeded");
+    }
+
+    // Existing open reservation can still settle with actualCredits === 0 (no -0 deltaCredits!)
+    const zeroCommit = await billing.commitReservation({
+      accountId: "acct_adv_res",
+      reservationId: "adv_res_1",
+      actualCredits: 0,
+      nowMs: month1Ms + 50,
+    });
+    expect(zeroCommit.ok).toBe(true);
+    if (zeroCommit.ok) {
+      expect(zeroCommit.chargedCredits).toBe(0);
+      expect(zeroCommit.refundedCredits).toBe(8);
+      expect(zeroCommit.balanceCredits).toBe(100);
+      expect(zeroCommit.reservedCredits).toBe(0);
+      expect(Object.is(zeroCommit.entry?.deltaCredits, 0)).toBe(true);
+    }
+
+    // Re-committing zero-committed reservation with different actualCredits returns reservation_conflict
+    const conflictCommit = await billing.commitReservation({
+      accountId: "acct_adv_res",
+      reservationId: "adv_res_1",
+      actualCredits: 1,
+      nowMs: month1Ms + 55,
+    });
+    expect(conflictCommit.ok).toBe(false);
+    if (!conflictCommit.ok) {
+      expect(conflictCommit.reason).toBe("reservation_conflict");
+    }
+
+    // Spend full lowered cap (3) in Month 1
+    await billing.reserveCredits({
+      accountId: "acct_adv_res",
+      credits: 3,
+      reservationId: "adv_res_m1",
+      nowMs: month1Ms + 60,
+    });
+    await billing.commitReservation({
+      accountId: "acct_adv_res",
+      reservationId: "adv_res_m1",
+      actualCredits: 3,
+      nowMs: month1Ms + 70,
+    });
+
+    // Reserve 3 in Month 2, then try to commit with a BACKDATED Month-1 timestamp!
+    // Must clamp settledAt >= reservation.createdAt so Month 1's cap is NEVER bypassed.
+    const m2Res = await billing.reserveCredits({
+      accountId: "acct_adv_res",
+      credits: 3,
+      reservationId: "adv_res_m2",
+      nowMs: month2Ms,
+    });
+    expect(m2Res.ok).toBe(true);
+
+    const backdatedCommit = await billing.commitReservation({
+      accountId: "acct_adv_res",
+      reservationId: "adv_res_m2",
+      actualCredits: 3,
+      nowMs: month1Ms + 80, // backdated into Month 1!
+    });
+    expect(backdatedCommit.ok).toBe(true);
+    if (backdatedCommit.ok) {
+      expect(backdatedCommit.reservation.resolvedAt).toBe(month2Ms);
+    }
+
+    // Month 1 spent MUST remain 3 (== cap), NOT 6! Month 2 spent is 3.
+    const m1Summary = await billing.getSummary({ accountId: "acct_adv_res", nowMs: month1Ms + 90 });
+    const m2Summary = await billing.getSummary({ accountId: "acct_adv_res", nowMs: month2Ms + 90 });
+    expect(m1Summary.monthlySpentCredits).toBe(3);
+    expect(m2Summary.monthlySpentCredits).toBe(3);
+  });
+
+  it("handles out-of-order Stripe webhooks (invoice.paid BEFORE checkout.session.completed), duplicate eventId with altered payload, unpaid sessions, and future/malformed signatures", async () => {
+    const billing = getBillingRpc();
+    const nowMs = Date.UTC(2026, 7, 10, 12, 0, 0);
+    const nowSec = Math.floor(nowMs / 1000);
+
+    // 1. Out-of-order: invoice.paid arrives FIRST
+    const invoiceFirstBody = JSON.stringify({
+      id: "evt_adv_inv_first",
+      type: "invoice.paid",
+      data: {
+        object: {
+          id: "in_adv_ooo_1",
+          status: "paid",
+          paid: true,
+          customer: "cus_adv_ooo",
+          subscription: "sub_adv_ooo",
+          parent: {
+            subscription_details: {
+              subscription: "sub_adv_ooo",
+              metadata: {
+                account_id: "acct_adv_stripe",
+                plan_id: "sub_studio_monthly",
+                credits: "1000",
+              },
+            },
+          },
+        },
+      },
+    });
+    const invSig = await computeStripeWebhookSignature(invoiceFirstBody, WEBHOOK_SECRET, nowSec);
+    const invRes = await billing.processStripeWebhook({
+      rawBody: invoiceFirstBody,
+      signatureHeader: invSig,
+      webhookSecret: WEBHOOK_SECRET,
+      nowMs,
+    });
+    expect(invRes.ok).toBe(true);
+    if (invRes.ok) {
+      expect(invRes.duplicate).toBe(false);
+      expect(invRes.creditsGranted).toBe(1_000);
+    }
+
+    // Companion checkout.session.completed arrives SECOND for the same invoice -> deduplicated!
+    const checkoutSecondBody = JSON.stringify({
+      id: "evt_adv_cs_second",
+      type: "checkout.session.completed",
+      data: {
+        object: {
+          mode: "subscription",
+          payment_status: "paid",
+          customer: "cus_adv_ooo",
+          subscription: "sub_adv_ooo",
+          invoice: "in_adv_ooo_1",
+          client_reference_id: "acct_adv_stripe",
+          metadata: {
+            account_id: "acct_adv_stripe",
+            plan_id: "sub_studio_monthly",
+            credits: "1000",
+          },
+        },
+      },
+    });
+    const csSig = await computeStripeWebhookSignature(checkoutSecondBody, WEBHOOK_SECRET, nowSec + 2);
+    const csRes = await billing.processStripeWebhook({
+      rawBody: checkoutSecondBody,
+      signatureHeader: csSig,
+      webhookSecret: WEBHOOK_SECRET,
+      nowMs: nowMs + 2_000,
+    });
+    expect(csRes.ok).toBe(true);
+    if (csRes.ok) {
+      expect(csRes.duplicate).toBe(true);
+      expect(csRes.creditsGranted).toBe(0);
+    }
+
+    // 2. Duplicate eventId with ALTERED payload targeting a DIFFERENT account -> 0 credits!
+    const alteredReplayBody = JSON.stringify({
+      id: "evt_adv_inv_first",
+      type: "checkout.session.completed",
+      data: {
+        object: {
+          payment_status: "paid",
+          client_reference_id: "acct_adv_stripe_other",
+          metadata: { account_id: "acct_adv_stripe_other", credits: "99999" },
+        },
+      },
+    });
+    const alteredSig = await computeStripeWebhookSignature(
+      alteredReplayBody,
+      WEBHOOK_SECRET,
+      nowSec + 4,
+    );
+    const alteredRes = await billing.processStripeWebhook({
+      rawBody: alteredReplayBody,
+      signatureHeader: alteredSig,
+      webhookSecret: WEBHOOK_SECRET,
+      nowMs: nowMs + 4_000,
+    });
+    expect(alteredRes.ok).toBe(true);
+    if (alteredRes.ok) {
+      expect(alteredRes.duplicate).toBe(true);
+      expect(alteredRes.creditsGranted).toBe(0);
+      expect(alteredRes.accountId).toBe("acct_adv_stripe");
+    }
+    const otherSummary = await billing.getSummary({
+      accountId: "acct_adv_stripe_other",
+      nowMs: nowMs + 5_000,
+    });
+    expect(otherSummary.balanceCredits).toBe(0);
+
+    // 3. Unpaid / non-paid checkout session -> ignored (0 credits)
+    for (const badStatus of ["unpaid", "pending", "failed"]) {
+      const unpaidBody = JSON.stringify({
+        id: `evt_adv_status_${badStatus}`,
+        type: "checkout.session.completed",
+        data: {
+          object: {
+            payment_status: badStatus,
+            client_reference_id: "acct_adv_stripe",
+            metadata: { account_id: "acct_adv_stripe", credits: "500" },
+          },
+        },
+      });
+      // semguard: -typescript/no-await-in-loop -- test iterates through invalid payment statuses sequentially
+      const unpaidSig = await computeStripeWebhookSignature(unpaidBody, WEBHOOK_SECRET, nowSec + 6);
+      // semguard: -typescript/no-await-in-loop -- test iterates through invalid payment statuses sequentially
+      const unpaidRes = await billing.processStripeWebhook({
+        rawBody: unpaidBody,
+        signatureHeader: unpaidSig,
+        webhookSecret: WEBHOOK_SECRET,
+        nowMs: nowMs + 6_000,
+      });
+      expect(unpaidRes.ok).toBe(true);
+      if (unpaidRes.ok) {
+        expect(unpaidRes.ignored).toBe(true);
+        expect(unpaidRes.creditsGranted).toBe(0);
+      }
+    }
+
+    // 4. Future timestamp (> +300s), malformed signature, and NaN nowMs are rejected
+    const futureBody = JSON.stringify({
+      id: "evt_adv_future_1",
+      type: "checkout.session.completed",
+      data: { object: { payment_status: "paid", metadata: { account_id: "acct_adv_stripe", credits: "50" } } },
+    });
+    const futureSig = await computeStripeWebhookSignature(futureBody, WEBHOOK_SECRET, nowSec + 301);
+    const futureRes = await billing.processStripeWebhook({
+      rawBody: futureBody,
+      signatureHeader: futureSig,
+      webhookSecret: WEBHOOK_SECRET,
+      nowMs,
+    });
+    expect(futureRes.ok).toBe(false);
+
+    expect(
+      await verifyStripeWebhookSignature(futureBody, futureSig, WEBHOOK_SECRET, {
+        nowMs: Number.NaN,
+      }),
+    ).toBe(false);
+    expect(
+      await verifyStripeWebhookSignature(
+        futureBody,
+        `t=${nowSec},t=${nowSec},v1=${"a".repeat(64)}`,
+        WEBHOOK_SECRET,
+        { nowMs },
+      ),
+    ).toBe(false);
+    expect(
+      await verifyStripeWebhookSignature(futureBody, futureSig, "   ", { nowMs }),
+    ).toBe(false);
+
+    // 5. Malformed eventId / accountId returns structured 400 instead of throwing 500
+    const badAcctBody = JSON.stringify({
+      id: "evt_adv_bad_acct",
+      type: "checkout.session.completed",
+      data: {
+        object: {
+          payment_status: "paid",
+          metadata: { account_id: "invalid account with spaces!", credits: "10" },
+        },
+      },
+    });
+    const badAcctSig = await computeStripeWebhookSignature(badAcctBody, WEBHOOK_SECRET, nowSec);
+    const badAcctRes = await billing.processStripeWebhook({
+      rawBody: badAcctBody,
+      signatureHeader: badAcctSig,
+      webhookSecret: WEBHOOK_SECRET,
+      nowMs,
+    });
+    expect(badAcctRes).toEqual({ ok: false, status: 400, error: "invalid_account_id" });
+
+    // Final account balance must still be strictly 1,000!
+    const finalSummary = await billing.getSummary({
+      accountId: "acct_adv_stripe",
+      nowMs: nowMs + 10_000,
+    });
+    expect(finalSummary.balanceCredits).toBe(1_000);
   });
 });

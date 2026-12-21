@@ -1,14 +1,16 @@
 // Formal specification of Usage Billing fail-closed HTTP security gates:
 // 1. Operator routes (`/admin/api/*` and `/mcp`):
 //    - Unconfigured Access -> 404 (pure RPC-only mode).
-//    - Malformed Access config -> 503.
+//    - Malformed/partial Access config -> 503.
 //    - Missing/invalid/expired JWT -> 401 EVEN when spoofed email header is supplied.
-//    - Non-allowlisted email or cross-site mutation -> 403.
-//    - Granted iff Access config is Valid, JWT is ValidAllowed, and not CrossSiteWrite.
+//    - Valid JWT missing email claim, non-allowlisted email, or cross-site mutation -> 403.
+//    - Granted (200) iff Access config is Valid, JWT is ValidAllowed, and not CrossSiteWrite.
 // 2. Dedicated Stripe webhook route (`POST /webhooks/stripe`):
 //    - Disabled (`STRIPE_WEBHOOK_SECRET` unset) -> 404.
-//    - Enabled with missing/invalid/expired HMAC-SHA256 signature -> 400.
-//    - Accepted iff `STRIPE_WEBHOOK_SECRET` is configured AND HMAC signature is Valid.
+//    - Enabled with missing, invalid/malformed, expired (>300s), or future (>300s)
+//      HMAC-SHA256 signature -> 400.
+//    - Accepted (200) iff `STRIPE_WEBHOOK_SECRET` is configured AND HMAC signature is Valid.
+// 3. Route isolation: `/webhooks/stripe` and `/admin/api/*` + `/mcp` are gated independently.
 
 const FAIL_CLOSED_UNCONFIGURED: Bool;
 const REQUIRE_VERIFIED_JWT: Bool;
@@ -16,11 +18,21 @@ const BLOCK_CROSS_SITE_WRITES: Bool;
 const REQUIRE_WEBHOOK_SECRET: Bool;
 const VERIFY_STRIPE_SIGNATURE: Bool;
 
-type RouteKind = | AdminRead | AdminSameOriginWrite | AdminCrossSiteWrite | StripeWebhook
+type RouteKind =
+    | AdminRead
+    | AdminSameOriginWrite
+    | AdminCrossSiteWrite
+    | AdminMcpSameOrigin
+    | StripeWebhook
 type AccessConfigState = | Unconfigured | Malformed | Valid
-type JwtState = | Missing | InvalidOrExpired | ValidAllowed | ValidDisallowed
+type JwtState =
+    | Missing
+    | InvalidOrExpired
+    | ValidMissingEmail
+    | ValidAllowed
+    | ValidDisallowed
 type WebhookConfigState = | Disabled | Enabled
-type StripeSigState = | SigMissing | SigInvalidOrExpired | SigValid
+type StripeSigState = | SigMissing | SigInvalidOrExpired | SigFuture | SigValid
 type HttpDecision = | Pending | Granted | Denied400 | Denied401 | Denied403 | Denied404 | Denied503
 
 struct State {
@@ -93,6 +105,7 @@ impl State {
                             SigValid => Granted,
                             SigMissing => if VERIFY_STRIPE_SIGNATURE { Denied400 } else { Granted },
                             SigInvalidOrExpired => if VERIFY_STRIPE_SIGNATURE { Denied400 } else { Granted },
+                            SigFuture => if VERIFY_STRIPE_SIGNATURE { Denied400 } else { Granted },
                         }
                     }
                 }
@@ -105,12 +118,14 @@ impl State {
                         let auth_ok = match self.jwt {
                             ValidAllowed => true,
                             ValidDisallowed => false,
+                            ValidMissingEmail => false,
                             Missing => !REQUIRE_VERIFIED_JWT && self.spoofed_email_header,
                             InvalidOrExpired => !REQUIRE_VERIFIED_JWT && self.spoofed_email_header,
                         };
                         if !auth_ok {
                             match self.jwt {
                                 ValidDisallowed => Denied403,
+                                ValidMissingEmail => Denied403,
                                 _ => Denied401,
                             }
                         } else if self.route == AdminCrossSiteWrite && BLOCK_CROSS_SITE_WRITES {
@@ -132,23 +147,28 @@ impl State {
         any {
             self.set_env(Unconfigured, Disabled),
             self.set_env(Malformed, Disabled),
+            self.set_env(Malformed, Enabled),
             self.set_env(Valid, Disabled),
             self.set_env(Unconfigured, Enabled),
             self.set_env(Valid, Enabled),
             self.set_admin_request(AdminRead, Missing, false),
             self.set_admin_request(AdminRead, Missing, true),
             self.set_admin_request(AdminSameOriginWrite, InvalidOrExpired, true),
+            self.set_admin_request(AdminRead, ValidMissingEmail, true),
             self.set_admin_request(AdminRead, ValidDisallowed, true),
             self.set_admin_request(AdminRead, ValidAllowed, false),
             self.set_admin_request(AdminSameOriginWrite, ValidAllowed, false),
+            self.set_admin_request(AdminMcpSameOrigin, ValidAllowed, false),
             self.set_admin_request(AdminCrossSiteWrite, ValidAllowed, false),
             self.set_webhook_request(SigMissing),
             self.set_webhook_request(SigInvalidOrExpired),
+            self.set_webhook_request(SigFuture),
             self.set_webhook_request(SigValid),
             self.evaluate_http(),
         }
     }
 
+    // 1. Authorization gate: Granted (200) occurs ONLY when strictly authorized.
     fn granted_only_when_strictly_authorized(self) -> Bool {
         if self.decision == Granted {
             if self.route == StripeWebhook {
@@ -162,6 +182,34 @@ impl State {
             true
         }
     }
+
+    // 2. Exact fail-closed status semantics: every non-Pending decision matches the exact
+    //    required HTTP refusal or grant code (no status downgrade or endpoint leakage).
+    fn exact_fail_closed_refusal_codes(self) -> Bool {
+        if self.decision == Pending {
+            true
+        } else if self.route == StripeWebhook {
+            if self.webhook_cfg == Disabled {
+                self.decision == Denied404
+            } else if self.stripe_sig == SigValid {
+                self.decision == Granted
+            } else {
+                self.decision == Denied400
+            }
+        } else if self.access_cfg == Unconfigured {
+            self.decision == Denied404
+        } else if self.access_cfg == Malformed {
+            self.decision == Denied503
+        } else if self.jwt == Missing || self.jwt == InvalidOrExpired {
+            self.decision == Denied401
+        } else if self.jwt == ValidDisallowed || self.jwt == ValidMissingEmail {
+            self.decision == Denied403
+        } else if self.route == AdminCrossSiteWrite {
+            self.decision == Denied403
+        } else {
+            self.decision == Granted
+        }
+    }
 }
 
 model fixed {
@@ -172,38 +220,54 @@ model fixed {
     const VERIFY_STRIPE_SIGNATURE = true;
     init = State::init;
     next = State::next;
-    invariants = [State::granted_only_when_strictly_authorized];
-    inductive = [State::granted_only_when_strictly_authorized];
+    invariants = [
+        State::granted_only_when_strictly_authorized,
+        State::exact_fail_closed_refusal_codes,
+    ];
+    inductive = [
+        State::granted_only_when_strictly_authorized,
+        State::exact_fail_closed_refusal_codes,
+    ];
     deadlock = false;
 }
 
 model bug_open_without_access_config {
     ..fixed;
     const FAIL_CLOSED_UNCONFIGURED = false;
+    invariants = [State::granted_only_when_strictly_authorized];
+    inductive = [];
     expect = invariant(State::granted_only_when_strictly_authorized);
 }
 
 model bug_trusts_spoofed_email_header {
     ..fixed;
     const REQUIRE_VERIFIED_JWT = false;
+    invariants = [State::granted_only_when_strictly_authorized];
+    inductive = [];
     expect = invariant(State::granted_only_when_strictly_authorized);
 }
 
 model bug_allows_cross_site_write {
     ..fixed;
     const BLOCK_CROSS_SITE_WRITES = false;
+    invariants = [State::granted_only_when_strictly_authorized];
+    inductive = [];
     expect = invariant(State::granted_only_when_strictly_authorized);
 }
 
 model bug_skips_stripe_signature_check {
     ..fixed;
     const VERIFY_STRIPE_SIGNATURE = false;
+    invariants = [State::granted_only_when_strictly_authorized];
+    inductive = [];
     expect = invariant(State::granted_only_when_strictly_authorized);
 }
 
 model bug_exposes_webhook_when_unconfigured {
     ..fixed;
     const REQUIRE_WEBHOOK_SECRET = false;
+    invariants = [State::granted_only_when_strictly_authorized];
+    inductive = [];
     expect = invariant(State::granted_only_when_strictly_authorized);
 }
 
@@ -215,7 +279,7 @@ test drive_access {
     strategy = random;
     coverage = strict;
     seeds = 30;
-    steps = 50;
+    steps = 60;
 }
 
 test dst_access {
@@ -224,6 +288,6 @@ test dst_access {
     runtime = bun;
     entry = "specs/dst_access.ts";
     coverage = strict;
-    seeds = 50;
-    steps = 60;
+    seeds = 60;
+    steps = 80;
 }

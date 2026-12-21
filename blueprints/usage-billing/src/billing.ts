@@ -85,6 +85,15 @@ interface StripeEventRecord {
   readonly processedAt: number;
 }
 
+interface PendingWrite {
+  readonly key: TupleKey;
+  readonly value: JsonValue;
+}
+
+interface StoredAccountRecord extends AccountBillingRecord {
+  readonly pendingWrites: readonly PendingWrite[];
+}
+
 function accountKey(accountId: string): TupleKey {
   return ["account", accountId];
 }
@@ -113,7 +122,7 @@ function stripeCustomerKey(stripeCustomerId: string): TupleKey {
   return ["stripe_customer", stripeCustomerId];
 }
 
-function defaultAccount(accountId: string, nowMs: number): AccountBillingRecord {
+function defaultAccount(accountId: string, nowMs: number): StoredAccountRecord {
   return {
     accountId,
     balanceCredits: 0,
@@ -127,7 +136,52 @@ function defaultAccount(accountId: string, nowMs: number): AccountBillingRecord 
     nextSeq: 1,
     createdAt: nowMs,
     updatedAt: nowMs,
+    pendingWrites: [],
   };
+}
+
+function toJsonTupleKey(key: TupleKey): JsonValue {
+  const out: (string | number)[] = [];
+  for (const seg of key) {
+    if (typeof seg === "string" || typeof seg === "number") {
+      out.push(seg);
+    } else {
+      throw new RangeError("Unsupported non-JSON tuple key segment in pending write");
+    }
+  }
+  return out;
+}
+
+function toJsonPendingWrites(writes: readonly PendingWrite[]): JsonValue {
+  return writes.map((item) => ({
+    key: toJsonTupleKey(item.key),
+    value: item.value,
+  }));
+}
+
+function decodePendingWrites(raw: JsonValue | undefined): readonly PendingWrite[] {
+  if (!Array.isArray(raw)) return [];
+  const out: PendingWrite[] = [];
+  for (const item of raw) {
+    if (!isJsonObject(item)) continue;
+    const keyRaw = item["key"];
+    if (!Array.isArray(keyRaw) || keyRaw.length === 0) continue;
+    const key: (string | number)[] = [];
+    let validKey = true;
+    for (const seg of keyRaw) {
+      if (typeof seg === "string" || (typeof seg === "number" && Number.isSafeInteger(seg))) {
+        key.push(seg);
+      } else {
+        validKey = false;
+        break;
+      }
+    }
+    if (!validKey) continue;
+    const value = item["value"];
+    if (value === undefined) continue;
+    out.push({ key, value });
+  }
+  return out;
 }
 
 function toJsonAutoTopUp(cfg: AutoTopUpConfig | null): JsonValue {
@@ -139,7 +193,7 @@ function toJsonAutoTopUp(cfg: AutoTopUpConfig | null): JsonValue {
   };
 }
 
-function toJsonAccount(record: AccountBillingRecord): JsonValue {
+function toJsonAccount(record: StoredAccountRecord): JsonValue {
   return {
     accountId: record.accountId,
     balanceCredits: record.balanceCredits,
@@ -153,6 +207,9 @@ function toJsonAccount(record: AccountBillingRecord): JsonValue {
     nextSeq: record.nextSeq,
     createdAt: record.createdAt,
     updatedAt: record.updatedAt,
+    ...(record.pendingWrites.length > 0
+      ? { pendingWrites: toJsonPendingWrites(record.pendingWrites) }
+      : {}),
   };
 }
 
@@ -182,7 +239,7 @@ function decodeAutoTopUp(raw: JsonValue | undefined): AutoTopUpConfig | null {
   return { enabled, thresholdCredits, topUpCredits };
 }
 
-function decodeAccount(value: JsonValue | undefined): AccountBillingRecord | null {
+function decodeAccount(value: JsonValue | undefined): StoredAccountRecord | null {
   if (!isJsonObject(value)) return null;
   const accountId = value["accountId"];
   if (typeof accountId !== "string" || accountId.length === 0) return null;
@@ -220,6 +277,7 @@ function decodeAccount(value: JsonValue | undefined): AccountBillingRecord | nul
       typeof seqRaw === "number" && Number.isSafeInteger(seqRaw) && seqRaw >= 1 ? seqRaw : 1,
     createdAt: typeof createdRaw === "number" && Number.isSafeInteger(createdRaw) ? createdRaw : 0,
     updatedAt: typeof updatedRaw === "number" && Number.isSafeInteger(updatedRaw) ? updatedRaw : 0,
+    pendingWrites: decodePendingWrites(value["pendingWrites"]),
   };
 }
 
@@ -382,10 +440,57 @@ function decodeMonthSpent(value: JsonValue | undefined): number {
 async function readAccount(
   table: KeystoneTableLike,
   accountId: string,
-): Promise<AccountBillingRecord | null> {
+): Promise<StoredAccountRecord | null> {
   const res = await table.get(accountKey(accountId));
   if (!res.found) return null;
   return decodeAccount(res.value);
+}
+
+/**
+ * Replays any pending secondary writes committed in the account WAL and clears the WAL.
+ * All secondary writes are deterministic absolute puts, so replay is 100% idempotent
+ * even across repeated mid-write transient faults.
+ */
+async function flushPendingWrites(
+  table: KeystoneTableLike,
+  account: StoredAccountRecord,
+): Promise<StoredAccountRecord> {
+  if (account.pendingWrites.length === 0) {
+    return account;
+  }
+  for (const item of account.pendingWrites) {
+    // semguard: -typescript/no-await-in-loop -- deterministic sequential WAL replay ensures crash-safe secondary materialization
+    await table.put(item.key, item.value);
+  }
+  const clean: StoredAccountRecord = {
+    ...account,
+    pendingWrites: [],
+  };
+  await table.put(accountKey(account.accountId), toJsonAccount(clean));
+  return clean;
+}
+
+async function recoverAccount(
+  table: KeystoneTableLike,
+  accountId: string,
+): Promise<StoredAccountRecord | null> {
+  const existing = await readAccount(table, accountId);
+  if (existing === null) return null;
+  return flushPendingWrites(table, existing);
+}
+
+async function commitAccountMutation(
+  table: KeystoneTableLike,
+  nextAccount: StoredAccountRecord,
+  secondaryWrites: readonly PendingWrite[],
+): Promise<StoredAccountRecord> {
+  const withWal: StoredAccountRecord = {
+    ...nextAccount,
+    pendingWrites: secondaryWrites,
+  };
+  // Single-row atomic commit point on ["account", accountId].
+  await table.put(accountKey(nextAccount.accountId), toJsonAccount(withWal));
+  return flushPendingWrites(table, withWal);
 }
 
 async function readMonthSpent(
@@ -547,11 +652,9 @@ export function createUsageBillingEngine(
       const idempotencyKey = parseIdentifier(input.idempotencyKey, "idempotencyKey");
       const nowMs = parseTimestampMs(input.nowMs);
 
-      // Perform all reads before any writes for transient-fault retry safety.
-      const [existingAccount, existingIdem] = await Promise.all([
-        readAccount(table, accountId),
-        table.get(idempotencyKeyTuple(accountId, idempotencyKey)),
-      ]);
+      // Recover any interrupted prior mutation BEFORE reading secondary keys.
+      const existingAccount = await recoverAccount(table, accountId);
+      const existingIdem = await table.get(idempotencyKeyTuple(accountId, idempotencyKey));
 
       if (existingIdem.found) {
         const prevEntry = decodeLedgerEntry(existingIdem.value);
@@ -595,26 +698,27 @@ export function createUsageBillingEngine(
         createdAt: nowMs,
       };
 
-      const nextAccount: AccountBillingRecord = {
+      const nextAccount: StoredAccountRecord = {
         ...base,
         balanceCredits: nextBalance,
         nextSeq: seq + 1,
         updatedAt: nowMs,
+        pendingWrites: [],
       };
 
-      await Promise.all([
-        table.put(accountKey(accountId), toJsonAccount(nextAccount)),
-        table.put(ledgerKey(accountId, seq, entryId), toJsonLedgerEntry(entry)),
-        table.put(idempotencyKeyTuple(accountId, idempotencyKey), toJsonLedgerEntry(entry)),
+      const entryJson = toJsonLedgerEntry(entry);
+      const committed = await commitAccountMutation(table, nextAccount, [
+        { key: ledgerKey(accountId, seq, entryId), value: entryJson },
+        { key: idempotencyKeyTuple(accountId, idempotencyKey), value: entryJson },
       ]);
 
       return {
         granted: true,
         duplicate: false,
         entry,
-        balanceCredits: nextAccount.balanceCredits,
-        reservedCredits: nextAccount.reservedCredits,
-        availableCredits: nextAccount.balanceCredits - nextAccount.reservedCredits,
+        balanceCredits: committed.balanceCredits,
+        reservedCredits: committed.reservedCredits,
+        availableCredits: committed.balanceCredits - committed.reservedCredits,
       };
     },
 
@@ -625,9 +729,9 @@ export function createUsageBillingEngine(
       const nowMs = parseTimestampMs(input.nowMs);
       const monthBucket = monthBucketForMs(nowMs);
 
-      // Perform all reads before any writes.
-      const [existingAccount, existingResRow, monthlySpentCredits] = await Promise.all([
-        readAccount(table, accountId),
+      // Recover any interrupted prior mutation BEFORE reading secondary keys.
+      const existingAccount = await recoverAccount(table, accountId);
+      const [existingResRow, monthlySpentCredits] = await Promise.all([
         table.get(reservationKey(accountId, reservationId)),
         readMonthSpent(table, accountId, monthBucket),
       ]);
@@ -694,10 +798,11 @@ export function createUsageBillingEngine(
       }
 
       const nextReserved = account.reservedCredits + credits;
-      const nextAccount: AccountBillingRecord = {
+      const nextAccount: StoredAccountRecord = {
         ...account,
         reservedCredits: nextReserved,
         updatedAt: nowMs,
+        pendingWrites: [],
       };
       const reservation: ReservationRecord = {
         reservationId,
@@ -710,18 +815,17 @@ export function createUsageBillingEngine(
         resolvedAt: null,
       };
 
-      await Promise.all([
-        table.put(accountKey(accountId), toJsonAccount(nextAccount)),
-        table.put(reservationKey(accountId, reservationId), toJsonReservation(reservation)),
+      const committed = await commitAccountMutation(table, nextAccount, [
+        { key: reservationKey(accountId, reservationId), value: toJsonReservation(reservation) },
       ]);
 
       return {
         ok: true,
         idempotent: false,
         reservation,
-        balanceCredits: nextAccount.balanceCredits,
-        reservedCredits: nextAccount.reservedCredits,
-        availableCredits: nextAccount.balanceCredits - nextAccount.reservedCredits,
+        balanceCredits: committed.balanceCredits,
+        reservedCredits: committed.reservedCredits,
+        availableCredits: committed.balanceCredits - committed.reservedCredits,
       };
     },
 
@@ -733,14 +837,10 @@ export function createUsageBillingEngine(
           ? undefined
           : parseNonNegativeCredits(input.actualCredits, "actualCredits");
       const nowMs = parseTimestampMs(input.nowMs);
-      const monthBucket = monthBucketForMs(nowMs);
 
-      // Perform all reads before any writes.
-      const [existingAccount, existingResRow, monthlySpentCredits] = await Promise.all([
-        readAccount(table, accountId),
-        table.get(reservationKey(accountId, reservationId)),
-        readMonthSpent(table, accountId, monthBucket),
-      ]);
+      // Recover any interrupted prior mutation BEFORE reading secondary keys.
+      const existingAccount = await recoverAccount(table, accountId);
+      const existingResRow = await table.get(reservationKey(accountId, reservationId));
 
       const reservation = existingResRow.found ? decodeReservation(existingResRow.value) : null;
       if (reservation === null) {
@@ -786,6 +886,11 @@ export function createUsageBillingEngine(
         );
       }
 
+      // Never backdate settlement before reservation creation (prevents charging a past month bucket).
+      const settledAt = Math.max(nowMs, reservation.createdAt);
+      const monthBucket = monthBucketForMs(settledAt);
+      const monthlySpentCredits = await readMonthSpent(table, accountId, monthBucket);
+
       const refundedCredits = reservation.reservedCredits - chargedCredits;
       const nextBalance = account.balanceCredits - chargedCredits;
       const nextReserved = account.reservedCredits - reservation.reservedCredits;
@@ -800,13 +905,13 @@ export function createUsageBillingEngine(
         accountId,
         seq,
         kind: "usage_commit",
-        deltaCredits: -chargedCredits,
+        deltaCredits: chargedCredits === 0 ? 0 : -chargedCredits,
         balanceAfterCredits: nextBalance,
         reason: `commit:${reservationId}`,
         idempotencyKey: null,
         reservationId,
         stripeEventId: null,
-        createdAt: nowMs,
+        createdAt: settledAt,
       };
 
       const nextReservation: ReservationRecord = {
@@ -814,31 +919,33 @@ export function createUsageBillingEngine(
         status: "committed",
         committedCredits: chargedCredits,
         ledgerEntryId: entryId,
-        resolvedAt: nowMs,
+        resolvedAt: settledAt,
       };
 
-      const nextAccount: AccountBillingRecord = {
+      const nextAccount: StoredAccountRecord = {
         ...account,
         balanceCredits: nextBalance,
         reservedCredits: nextReserved,
         nextSeq: seq + 1,
-        updatedAt: nowMs,
+        updatedAt: settledAt,
+        pendingWrites: [],
       };
 
-      const writes: Promise<unknown>[] = [
-        table.put(accountKey(accountId), toJsonAccount(nextAccount)),
-        table.put(reservationKey(accountId, reservationId), toJsonReservation(nextReservation)),
-        table.put(ledgerKey(accountId, seq, entryId), toJsonLedgerEntry(entry)),
+      const secondaryWrites: PendingWrite[] = [
+        { key: reservationKey(accountId, reservationId), value: toJsonReservation(nextReservation) },
+        { key: ledgerKey(accountId, seq, entryId), value: toJsonLedgerEntry(entry) },
       ];
       if (chargedCredits > 0) {
-        writes.push(
-          table.put(monthUsageKey(accountId, monthBucket), {
+        secondaryWrites.push({
+          key: monthUsageKey(accountId, monthBucket),
+          value: {
             spentCredits: monthlySpentCredits + chargedCredits,
-            updatedAt: nowMs,
-          }),
-        );
+            updatedAt: settledAt,
+          },
+        });
       }
-      await Promise.all(writes);
+
+      const committed = await commitAccountMutation(table, nextAccount, secondaryWrites);
 
       return {
         ok: true,
@@ -846,9 +953,9 @@ export function createUsageBillingEngine(
         reservation: nextReservation,
         chargedCredits,
         refundedCredits,
-        balanceCredits: nextAccount.balanceCredits,
-        reservedCredits: nextAccount.reservedCredits,
-        availableCredits: nextAccount.balanceCredits - nextAccount.reservedCredits,
+        balanceCredits: committed.balanceCredits,
+        reservedCredits: committed.reservedCredits,
+        availableCredits: committed.balanceCredits - committed.reservedCredits,
         entry,
       };
     },
@@ -858,11 +965,9 @@ export function createUsageBillingEngine(
       const reservationId = parseIdentifier(input.reservationId, "reservationId");
       const nowMs = parseTimestampMs(input.nowMs);
 
-      // Perform all reads before any writes.
-      const [existingAccount, existingResRow] = await Promise.all([
-        readAccount(table, accountId),
-        table.get(reservationKey(accountId, reservationId)),
-      ]);
+      // Recover any interrupted prior mutation BEFORE reading secondary keys.
+      const existingAccount = await recoverAccount(table, accountId);
+      const existingResRow = await table.get(reservationKey(accountId, reservationId));
 
       const reservation = existingResRow.found ? decodeReservation(existingResRow.value) : null;
       if (reservation === null) {
@@ -891,22 +996,26 @@ export function createUsageBillingEngine(
         };
       }
 
-      const nextReserved = Math.max(0, account.reservedCredits - reservation.reservedCredits);
-      const nextAccount: AccountBillingRecord = {
+      const nextReserved = account.reservedCredits - reservation.reservedCredits;
+      if (nextReserved < 0 || account.balanceCredits < nextReserved) {
+        throw new RangeError("Account balance/reservation invariant violation detected");
+      }
+      const resolvedAt = Math.max(nowMs, reservation.createdAt);
+      const nextAccount: StoredAccountRecord = {
         ...account,
         reservedCredits: nextReserved,
-        updatedAt: nowMs,
+        updatedAt: resolvedAt,
+        pendingWrites: [],
       };
       const nextReservation: ReservationRecord = {
         ...reservation,
         status: "released",
         committedCredits: 0,
-        resolvedAt: nowMs,
+        resolvedAt,
       };
 
-      await Promise.all([
-        table.put(accountKey(accountId), toJsonAccount(nextAccount)),
-        table.put(reservationKey(accountId, reservationId), toJsonReservation(nextReservation)),
+      const committed = await commitAccountMutation(table, nextAccount, [
+        { key: reservationKey(accountId, reservationId), value: toJsonReservation(nextReservation) },
       ]);
 
       return {
@@ -914,9 +1023,9 @@ export function createUsageBillingEngine(
         idempotent: false,
         reservation: nextReservation,
         releasedCredits: reservation.reservedCredits,
-        balanceCredits: nextAccount.balanceCredits,
-        reservedCredits: nextAccount.reservedCredits,
-        availableCredits: nextAccount.balanceCredits - nextAccount.reservedCredits,
+        balanceCredits: committed.balanceCredits,
+        reservedCredits: committed.reservedCredits,
+        availableCredits: committed.balanceCredits - committed.reservedCredits,
       };
     },
 
@@ -925,10 +1034,8 @@ export function createUsageBillingEngine(
       const nowMs = parseTimestampMs(input.nowMs);
       const monthBucket = monthBucketForMs(nowMs);
 
-      const [account, monthlySpentCredits] = await Promise.all([
-        readAccount(table, accountId),
-        readMonthSpent(table, accountId, monthBucket),
-      ]);
+      const account = await recoverAccount(table, accountId);
+      const monthlySpentCredits = await readMonthSpent(table, accountId, monthBucket);
 
       return buildSummary(accountId, account, monthlySpentCredits, monthBucket, true);
     },
@@ -937,6 +1044,8 @@ export function createUsageBillingEngine(
       const accountId = parseAccountId(input.accountId);
       const limit = parseLimit(input.limit);
       const direction = input.order === undefined ? "desc" : parseListOrder(input.order);
+
+      await recoverAccount(table, accountId);
 
       const page = await table.scan(["ledger", accountId], { limit, direction });
       const entries: LedgerEntryRecord[] = [];
@@ -961,17 +1070,16 @@ export function createUsageBillingEngine(
       const nextMonthlyCap = hasMonthlyCap ? parseMonthlyCapCredits(input.monthlyCapCredits) : undefined;
       const nextAutoTopUp = hasAutoTopUp ? parseAutoTopUpConfig(input.autoTopUp) : undefined;
 
-      const [existingAccount, monthlySpentCredits] = await Promise.all([
-        readAccount(table, accountId),
-        readMonthSpent(table, accountId, monthBucket),
-      ]);
+      const existingAccount = await recoverAccount(table, accountId);
+      const monthlySpentCredits = await readMonthSpent(table, accountId, monthBucket);
 
       const base = existingAccount ?? defaultAccount(accountId, nowMs);
-      const nextAccount: AccountBillingRecord = {
+      const nextAccount: StoredAccountRecord = {
         ...base,
         monthlyCapCredits: nextMonthlyCap !== undefined ? nextMonthlyCap : base.monthlyCapCredits,
         autoTopUp: nextAutoTopUp !== undefined ? nextAutoTopUp : base.autoTopUp,
         updatedAt: nowMs,
+        pendingWrites: [],
       };
 
       await table.put(accountKey(accountId), toJsonAccount(nextAccount));
@@ -1110,7 +1218,12 @@ export function createUsageBillingEngine(
         return { ok: false, status: 400, error: "malformed_stripe_event" };
       }
 
-      const eventId = parseIdentifier(eventIdRaw, "eventId");
+      let eventId: string;
+      try {
+        eventId = parseIdentifier(eventIdRaw, "eventId");
+      } catch {
+        return { ok: false, status: 400, error: "malformed_stripe_event" };
+      }
       const eventType = eventTypeRaw.trim();
 
       // Deduplication check before any mutation.
@@ -1120,7 +1233,7 @@ export function createUsageBillingEngine(
         return {
           ok: true,
           eventId,
-          eventType,
+          eventType: decoded?.eventType ?? eventType,
           duplicate: true,
           ignored: false,
           accountId: decoded?.accountId ?? null,
@@ -1219,21 +1332,46 @@ export function createUsageBillingEngine(
         };
       }
 
-      const accountId = parseAccountId(accountIdRaw);
+      let accountId: string;
+      try {
+        accountId = parseAccountId(accountIdRaw);
+      } catch {
+        return { ok: false, status: 400, error: "invalid_account_id" };
+      }
+
+      // Recover any interrupted prior mutation on this account BEFORE checking secondary keys.
+      const existingAccount = await recoverAccount(table, accountId);
+
+      // Re-check stripe_event after WAL recovery in case an earlier attempt committed the
+      // account WAL and failed before writing stripe_event.
+      const recoveredEventRow = await table.get(stripeEventKey(eventId));
+      if (recoveredEventRow.found) {
+        const decoded = decodeStripeEvent(recoveredEventRow.value);
+        return {
+          ok: true,
+          eventId,
+          eventType: decoded?.eventType ?? eventType,
+          duplicate: true,
+          ignored: false,
+          accountId: decoded?.accountId ?? accountId,
+          creditsGranted: 0,
+          ...(existingAccount !== null ? { balanceCredits: existingAccount.balanceCredits } : {}),
+        };
+      }
 
       if (supportedSubscriptionEvents) {
-        const existingAccount = await readAccount(table, accountId);
         const base = existingAccount ?? defaultAccount(accountId, nowMs);
         const nextStatus: SubscriptionStatus =
           eventType === "customer.subscription.deleted"
             ? "canceled"
             : mapStripeSubscriptionStatus(dataObj["status"]);
-        const nextAccount: AccountBillingRecord = {
+        const nextAccount: StoredAccountRecord = {
           ...base,
           stripeCustomerId: stripeCustomerId ?? base.stripeCustomerId,
           stripeSubscriptionId: stripeSubscriptionId ?? base.stripeSubscriptionId,
           subscriptionStatus: nextStatus,
           updatedAt: nowMs,
+          pendingWrites: [],
         };
         const eventRecord: StripeEventRecord = {
           eventId,
@@ -1243,14 +1381,13 @@ export function createUsageBillingEngine(
           ledgerEntryId: null,
           processedAt: nowMs,
         };
-        const writes: Promise<unknown>[] = [
-          table.put(accountKey(accountId), toJsonAccount(nextAccount)),
-          table.put(stripeEventKey(eventId), { ...eventRecord }),
+        const secondaryWrites: PendingWrite[] = [
+          { key: stripeEventKey(eventId), value: { ...eventRecord } },
         ];
         if (stripeCustomerId !== null) {
-          writes.push(table.put(stripeCustomerKey(stripeCustomerId), { accountId }));
+          secondaryWrites.push({ key: stripeCustomerKey(stripeCustomerId), value: { accountId } });
         }
-        await Promise.all(writes);
+        const committed = await commitAccountMutation(table, nextAccount, secondaryWrites);
         return {
           ok: true,
           eventId,
@@ -1259,13 +1396,32 @@ export function createUsageBillingEngine(
           ignored: false,
           accountId,
           creditsGranted: 0,
-          balanceCredits: nextAccount.balanceCredits,
+          balanceCredits: committed.balanceCredits,
+        };
+      }
+
+      const paymentStatus = dataObj["payment_status"];
+      if (
+        eventType === "checkout.session.completed" &&
+        paymentStatus !== undefined &&
+        paymentStatus !== "paid" &&
+        paymentStatus !== "no_payment_required"
+      ) {
+        return {
+          ok: true,
+          eventId,
+          eventType,
+          duplicate: false,
+          ignored: true,
+          accountId: null,
+          creditsGranted: 0,
         };
       }
 
       if (
-        eventType === "checkout.session.completed" &&
-        dataObj["payment_status"] === "unpaid"
+        eventType === "invoice.paid" &&
+        (dataObj["paid"] === false ||
+          (typeof dataObj["status"] === "string" && dataObj["status"] !== "paid"))
       ) {
         return {
           ok: true,
@@ -1293,10 +1449,7 @@ export function createUsageBillingEngine(
       // Credit-granting events (`checkout.session.completed`, `invoice.paid`):
       // Deduplicate subscription initial checkout + invoice.paid by shared Stripe invoice ID when present.
       const idemKey = invoiceId !== null ? `stripe:invoice:${invoiceId}` : `stripe:${eventId}`;
-      const [existingAccount, existingIdem] = await Promise.all([
-        readAccount(table, accountId),
-        table.get(idempotencyKeyTuple(accountId, idemKey)),
-      ]);
+      const existingIdem = await table.get(idempotencyKeyTuple(accountId, idemKey));
 
       if (existingIdem.found) {
         const acct = existingAccount ?? defaultAccount(accountId, nowMs);
@@ -1359,7 +1512,7 @@ export function createUsageBillingEngine(
         stripeSubscriptionId !== null ||
         planSpec?.kind === "subscription";
 
-      const nextAccount: AccountBillingRecord = {
+      const nextAccount: StoredAccountRecord = {
         ...base,
         balanceCredits: nextBalance,
         planId: planSpec?.id ?? planIdRaw ?? base.planId,
@@ -1368,6 +1521,7 @@ export function createUsageBillingEngine(
         subscriptionStatus: isSubEvent ? "active" : base.subscriptionStatus,
         nextSeq: seq + 1,
         updatedAt: nowMs,
+        pendingWrites: [],
       };
 
       const eventRecord: StripeEventRecord = {
@@ -1379,16 +1533,16 @@ export function createUsageBillingEngine(
         processedAt: nowMs,
       };
 
-      const writes: Promise<unknown>[] = [
-        table.put(accountKey(accountId), toJsonAccount(nextAccount)),
-        table.put(ledgerKey(accountId, seq, entryId), toJsonLedgerEntry(entry)),
-        table.put(idempotencyKeyTuple(accountId, idemKey), toJsonLedgerEntry(entry)),
-        table.put(stripeEventKey(eventId), { ...eventRecord }),
+      const entryJson = toJsonLedgerEntry(entry);
+      const secondaryWrites: PendingWrite[] = [
+        { key: ledgerKey(accountId, seq, entryId), value: entryJson },
+        { key: idempotencyKeyTuple(accountId, idemKey), value: entryJson },
+        { key: stripeEventKey(eventId), value: { ...eventRecord } },
       ];
       if (stripeCustomerId !== null) {
-        writes.push(table.put(stripeCustomerKey(stripeCustomerId), { accountId }));
+        secondaryWrites.push({ key: stripeCustomerKey(stripeCustomerId), value: { accountId } });
       }
-      await Promise.all(writes);
+      const committed = await commitAccountMutation(table, nextAccount, secondaryWrites);
 
       return {
         ok: true,
@@ -1398,7 +1552,7 @@ export function createUsageBillingEngine(
         ignored: false,
         accountId,
         creditsGranted: creditsToAdd,
-        balanceCredits: nextAccount.balanceCredits,
+        balanceCredits: committed.balanceCredits,
       };
     },
 

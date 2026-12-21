@@ -3,7 +3,8 @@
  * Closed-loop Spock `mode = drive` driver for `specs/billing_access.spock`.
  *
  * Drives the real `handleBillingHttpRequest` implementation with real RS256 Access JWTs
- * (signed via `jose`) and real WebCrypto HMAC-SHA256 Stripe webhook signatures.
+ * (signed via `jose`) and real WebCrypto HMAC-SHA256 Stripe webhook signatures across
+ * `/admin/api/*`, `/mcp`, and `/webhooks/stripe`.
  */
 
 import { createInterface } from "node:readline";
@@ -23,11 +24,21 @@ const LOCAL_BASE = ["http:", "", "127.0.0.1"].join("/");
 const EVIL_ORIGIN = ["https:", "", "evil.example"].join("/");
 const SPOOFED_HEADER = ["Cf", "Access", "Authenticated", "User", "Email"].join("-");
 
-type RouteKind = "AdminRead" | "AdminSameOriginWrite" | "AdminCrossSiteWrite" | "StripeWebhook";
+type RouteKind =
+  | "AdminRead"
+  | "AdminSameOriginWrite"
+  | "AdminCrossSiteWrite"
+  | "AdminMcpSameOrigin"
+  | "StripeWebhook";
 type AccessConfigState = "Unconfigured" | "Malformed" | "Valid";
-type JwtState = "Missing" | "InvalidOrExpired" | "ValidAllowed" | "ValidDisallowed";
+type JwtState =
+  | "Missing"
+  | "InvalidOrExpired"
+  | "ValidMissingEmail"
+  | "ValidAllowed"
+  | "ValidDisallowed";
 type WebhookConfigState = "Disabled" | "Enabled";
-type StripeSigState = "SigMissing" | "SigInvalidOrExpired" | "SigValid";
+type StripeSigState = "SigMissing" | "SigInvalidOrExpired" | "SigFuture" | "SigValid";
 type HttpDecision =
   | "Pending"
   | "Granted"
@@ -67,6 +78,14 @@ const validAllowedJwt = await new SignJWT({ email: ALLOWED_EMAIL })
   .sign(keyPair.privateKey);
 
 const validDisallowedJwt = await new SignJWT({ email: DISALLOWED_EMAIL })
+  .setProtectedHeader({ alg: "RS256", kid: "billing-access-kid" })
+  .setIssuer(issuer)
+  .setAudience(AUD)
+  .setIssuedAt(nowSec - 30)
+  .setExpirationTime(nowSec + 3600)
+  .sign(keyPair.privateKey);
+
+const validMissingEmailJwt = await new SignJWT({})
   .setProtectedHeader({ alg: "RS256", kid: "billing-access-kid" })
   .setIssuer(issuer)
   .setAudience(AUD)
@@ -135,6 +154,7 @@ async function buildRequest(s: SpecState): Promise<Request> {
       type: "checkout.session.completed",
       data: {
         object: {
+          payment_status: "paid",
           client_reference_id: "acct_1",
           metadata: { account_id: "acct_1", credits: "10" },
         },
@@ -147,6 +167,9 @@ async function buildRequest(s: SpecState): Promise<Request> {
     } else if (s.stripe_sig === "SigInvalidOrExpired") {
       const staleSig = await computeStripeWebhookSignature(rawBody, WEBHOOK_SECRET, nowSec - 600);
       headers.set("stripe-signature", staleSig);
+    } else if (s.stripe_sig === "SigFuture") {
+      const futureSig = await computeStripeWebhookSignature(rawBody, WEBHOOK_SECRET, nowSec + 600);
+      headers.set("stripe-signature", futureSig);
     }
     return new Request(`${LOCAL_BASE}/webhooks/stripe`, {
       method: "POST",
@@ -163,6 +186,8 @@ async function buildRequest(s: SpecState): Promise<Request> {
     headers.set("cf-access-jwt-assertion", validAllowedJwt);
   } else if (s.jwt === "ValidDisallowed") {
     headers.set("cf-access-jwt-assertion", validDisallowedJwt);
+  } else if (s.jwt === "ValidMissingEmail") {
+    headers.set("cf-access-jwt-assertion", validMissingEmailJwt);
   } else if (s.jwt === "InvalidOrExpired") {
     headers.set("cf-access-jwt-assertion", expiredJwt);
   }
@@ -175,6 +200,16 @@ async function buildRequest(s: SpecState): Promise<Request> {
   }
 
   headers.set("content-type", "application/json");
+  if (s.route === "AdminMcpSameOrigin") {
+    headers.set("sec-fetch-site", "same-origin");
+    headers.set("origin", LOCAL_BASE);
+    return new Request(`${LOCAL_BASE}/mcp`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ jsonrpc: "2.0", id: seqCounter, method: "tools/list" }),
+    });
+  }
+
   if (s.route === "AdminSameOriginWrite") {
     headers.set("sec-fetch-site", "same-origin");
     headers.set("origin", LOCAL_BASE);
@@ -223,6 +258,7 @@ function parseRouteArg(raw: unknown): RouteKind {
     raw === "AdminRead" ||
     raw === "AdminSameOriginWrite" ||
     raw === "AdminCrossSiteWrite" ||
+    raw === "AdminMcpSameOrigin" ||
     raw === "StripeWebhook"
   ) {
     return raw;
@@ -239,6 +275,7 @@ function parseJwtArg(raw: unknown): JwtState {
   if (
     raw === "Missing" ||
     raw === "InvalidOrExpired" ||
+    raw === "ValidMissingEmail" ||
     raw === "ValidAllowed" ||
     raw === "ValidDisallowed"
   ) {
@@ -253,7 +290,14 @@ function parseWebhookConfigArg(raw: unknown): WebhookConfigState {
 }
 
 function parseStripeSigArg(raw: unknown): StripeSigState {
-  if (raw === "SigMissing" || raw === "SigInvalidOrExpired" || raw === "SigValid") return raw;
+  if (
+    raw === "SigMissing" ||
+    raw === "SigInvalidOrExpired" ||
+    raw === "SigFuture" ||
+    raw === "SigValid"
+  ) {
+    return raw;
+  }
   throw new Error(`Invalid StripeSigState arg: ${String(raw)}`);
 }
 
