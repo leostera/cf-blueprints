@@ -144,7 +144,7 @@ describe("cf-blueprints CLI", () => {
     const parsedAll: {
       blueprints: Array<{ slug: string; status: string }>;
     } = JSON.parse(all.stdout);
-    expect(parsedAll.blueprints.some((b) => b.slug === "email-auth" && b.status === "planned")).toBe(true);
+    expect(parsedAll.blueprints.some((b) => b.slug === "auth" && b.status === "planned")).toBe(true);
   });
 
   test("info prints local, external, and planned details and errors on unknown slug", async () => {
@@ -281,7 +281,7 @@ describe("cf-blueprints CLI", () => {
       "create",
       join(makeTempDir("cf-cli-planned-"), "out"),
       "--blocks",
-      "email-auth",
+      "auth",
       "--blueprints-dir",
       bpDir,
     ]);
@@ -323,7 +323,7 @@ describe("cf-blueprints CLI", () => {
     expect(extRes.code).toBe(0);
     expect(extRes.stdout).toContain("bunx fatedb create ./units/db");
 
-    const plannedRes = await runCli(["add", "email-auth", "--blueprints-dir", bpDir]);
+    const plannedRes = await runCli(["add", "auth", "--blueprints-dir", bpDir]);
     expect(plannedRes.code).toBe(1);
     expect(plannedRes.stderr).toContain("planned");
   });

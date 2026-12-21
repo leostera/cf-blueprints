@@ -36,7 +36,7 @@ First-party blueprints live under `blueprints/<slug>/` and are discovered automa
 | `keystonedb` | available | storage | external | Multi-tenant ordered KV & lease database on SQLite DOs with live watches |
 | `cloudcache` | available | cache | external | Content-addressed build & Bazel remote cache on R2 + SQLite DO ledger |
 | `waitlist` | planned | growth | first-party | Pre-launch waitlist with double opt-in, referrals, and Access console |
-| `email-auth` | planned | auth | first-party | Passwordless magic-link & OTP auth with signed sessions and grants |
+| `auth` | planned | auth | first-party | Passwordless OTP, OAuth PKCE, sessions, handle claim, and device pairing |
 | `usage-billing` | planned | billing | first-party | Metered usage ingestion, quotas, and billing ledger on SQLite DOs |
 | `gdpr-privacy` | planned | compliance | first-party | Consent tracking, DSAR exports/deletions, and retention workflows |
 | `admin-console` | planned | ops | first-party | Cloudflare Access-gated control plane shell and `/mcp` aggregator |

@@ -222,17 +222,17 @@ export const PLANNED_BLUEPRINTS: readonly PlannedBlueprintEntry[] = Object.freez
     kind: "planned",
     status: "planned",
     source: "first-party",
-    slug: validateBlueprintSlug("email-auth"),
-    name: "Email Auth",
-    summary: "Passwordless magic-link & OTP auth with signed sessions and grants",
+    slug: validateBlueprintSlug("auth"),
+    name: "Auth",
+    summary: "Passwordless OTP, OAuth PKCE, sessions, handle claim, and device pairing",
     description:
-      "Self-hosted passwordless email authentication Worker with magic links, short-lived OTP codes, session revocation, and per-app RPC grants.",
+      "Self-hosted authentication Worker backed by embedded KeystoneDB with email OTP, pluggable OAuth PKCE, hashed HttpOnly sessions, CSRF protection, handle claims, device pairing, and per-app RPC.",
     category: "auth",
-    primitives: Object.freeze(["workers", "durable-objects-sqlite", "email-routing", "service-bindings"] as const),
+    primitives: Object.freeze(["workers", "durable-objects-sqlite", "email-routing", "service-bindings", "cloudflare-access"] as const),
     console: Object.freeze({
       supported: true,
       accessRequired: true,
-      description: "Planned Access-gated user/session inspection console.",
+      description: "Planned Access-gated user/session inspection console and /mcp.",
     }),
   }),
   Object.freeze({
