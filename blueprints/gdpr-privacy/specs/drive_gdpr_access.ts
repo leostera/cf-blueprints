@@ -3,10 +3,7 @@
  * Closed-loop Spock `mode = drive` driver for `specs/gdpr_access.spock`.
  *
  * Drives the real `handleGdprHttpRequest` + `checkOperatorAccess` implementation
- * with real RS256 JWTs signed via `jose` against an in-process JWKS, testing:
- * - Opt-in `GET /privacy` (`PRIVACY_NOTICE_ENABLED === "true"` vs 404)
- * - Unconfigured RPC-only 404 mode, malformed config 503 mode, JWKS outage 503 mode
- * - Missing/expired/disallowed JWTs, spoofed email headers, and cross-site write protection.
+ * over line-delimited JSON stdio with real RS256 JWTs signed via `jose`.
  */
 
 import { createInterface } from "node:readline";
@@ -28,8 +25,8 @@ const EVIL_ORIGIN = ["https:", "", "evil.example"].join("/");
 const SPOOFED_HEADER = ["Cf", "Access", "Authenticated", "User", "Email"].join("-");
 
 type RouteKind = "OperatorRoute" | "PrivacyRoute";
-type AccessConfigState = "Unconfigured" | "Malformed" | "Valid" | "KeysDown";
-type JwtState = "Missing" | "InvalidOrExpired" | "ValidAllowed" | "ValidDisallowed";
+type AccessConfigState = "Unconfigured" | "PartialConfig" | "Malformed" | "Valid" | "KeysDown";
+type JwtState = "Missing" | "InvalidOrExpired" | "MissingEmail" | "ValidAllowed" | "ValidDisallowed";
 type RequestKind = "SafeRead" | "SameOriginWrite" | "CrossSiteWrite";
 type HttpDecision =
   | "Pending"
@@ -48,6 +45,10 @@ interface SpecState {
   readonly spoofed_email_header: boolean;
   readonly req_kind: RequestKind;
   readonly decision: HttpDecision;
+  readonly total_evaluated: number;
+  readonly total_granted: number;
+  readonly total_denied: number;
+  readonly total_privacy_served: number;
 }
 
 const keyPair = await generateKeyPair("RS256");
@@ -69,6 +70,14 @@ const validAllowedJwt = await new SignJWT({ email: ALLOWED_EMAIL })
   .sign(keyPair.privateKey);
 
 const validDisallowedJwt = await new SignJWT({ email: DISALLOWED_EMAIL })
+  .setProtectedHeader({ alg: "RS256", kid: "gdpr-test-key-1" })
+  .setIssuer(issuer)
+  .setAudience(AUD)
+  .setIssuedAt(nowEpochSec - 30)
+  .setExpirationTime(nowEpochSec + 3600)
+  .sign(keyPair.privateKey);
+
+const missingEmailJwt = await new SignJWT({ sub: "user-no-email" })
   .setProtectedHeader({ alg: "RS256", kid: "gdpr-test-key-1" })
   .setIssuer(issuer)
   .setAudience(AUD)
@@ -99,6 +108,10 @@ let state: SpecState = {
   spoofed_email_header: false,
   req_kind: "SafeRead",
   decision: "Pending",
+  total_evaluated: 0,
+  total_granted: 0,
+  total_denied: 0,
+  total_privacy_served: 0,
 };
 
 function resetState(): SpecState {
@@ -110,6 +123,10 @@ function resetState(): SpecState {
     spoofed_email_header: false,
     req_kind: "SafeRead",
     decision: "Pending",
+    total_evaluated: 0,
+    total_granted: 0,
+    total_denied: 0,
+    total_privacy_served: 0,
   };
   return state;
 }
@@ -118,6 +135,12 @@ function buildEnv(s: SpecState): GdprHttpEnv {
   const privacyFlag = s.privacy_enabled ? "true" : "false";
   if (s.config === "Unconfigured") {
     return { PRIVACY_NOTICE_ENABLED: privacyFlag };
+  }
+  if (s.config === "PartialConfig") {
+    return {
+      PRIVACY_NOTICE_ENABLED: privacyFlag,
+      ACCESS_TEAM_DOMAIN: TEAM_DOMAIN,
+    };
   }
   if (s.config === "Malformed") {
     return {
@@ -142,6 +165,8 @@ function buildRequest(s: SpecState): Request {
     headers.set("cf-access-jwt-assertion", validAllowedJwt);
   } else if (s.jwt === "ValidDisallowed") {
     headers.set("cf-access-jwt-assertion", validDisallowedJwt);
+  } else if (s.jwt === "MissingEmail") {
+    headers.set("cf-access-jwt-assertion", missingEmailJwt);
   } else if (s.jwt === "InvalidOrExpired") {
     headers.set("cf-access-jwt-assertion", expiredJwt);
   }
@@ -174,7 +199,13 @@ function parseRouteArg(raw: unknown): RouteKind {
 }
 
 function parseConfigArg(raw: unknown): AccessConfigState {
-  if (raw === "Unconfigured" || raw === "Malformed" || raw === "Valid" || raw === "KeysDown") {
+  if (
+    raw === "Unconfigured" ||
+    raw === "PartialConfig" ||
+    raw === "Malformed" ||
+    raw === "Valid" ||
+    raw === "KeysDown"
+  ) {
     return raw;
   }
   throw new Error(`Invalid AccessConfigState arg: ${JSON.stringify(raw)}`);
@@ -184,6 +215,7 @@ function parseJwtArg(raw: unknown): JwtState {
   if (
     raw === "Missing" ||
     raw === "InvalidOrExpired" ||
+    raw === "MissingEmail" ||
     raw === "ValidAllowed" ||
     raw === "ValidDisallowed"
   ) {
@@ -254,7 +286,17 @@ async function handleAction(rawAction: string, args: readonly unknown[]): Promis
       } else {
         throw new Error(`Unexpected HTTP status ${response.status}`);
       }
-      state = { ...state, decision: nextDecision };
+      state = {
+        ...state,
+        decision: nextDecision,
+        total_evaluated: state.total_evaluated + 1,
+        total_granted: state.total_granted + (nextDecision === "Granted" ? 1 : 0),
+        total_privacy_served:
+          state.total_privacy_served + (nextDecision === "PrivacyServed" ? 1 : 0),
+        total_denied:
+          state.total_denied +
+          (nextDecision === "Granted" || nextDecision === "PrivacyServed" ? 0 : 1),
+      };
       return state;
     }
     case "stutter":

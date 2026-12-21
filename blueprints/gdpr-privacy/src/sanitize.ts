@@ -3,20 +3,26 @@
  * portable data exports.
  *
  * Security invariant: `sanitizeExportValue` and `sanitizeExportSources` NEVER emit
- * any object property whose name matches password / secret / token / hash / key /
- * credential / cookie / authorization / encrypted (case-insensitive) at any depth,
- * even if an explicit allowlist was provided.
+ * any object property whose name matches password / passphrase / passwd / secret /
+ * token / hash / key / credential / cookie / authorization / encrypted / bearer /
+ * jwt (case-insensitive) or prototype-pollution keys (`__proto__`, `constructor`,
+ * `prototype`) at any depth, even if an explicit allowlist was provided.
  */
 
 import { isPlainRecord, sha256Hex, type JsonValue } from "./types.js";
 
 export const FORBIDDEN_EXPORT_KEY_PATTERN =
-  /(password|secret|token|hash|key|credential|cookie|authorization|encrypted)/i;
+  /(pass[-_]?word|pass[-_]?phrase|passwd|secret|token|hash|key|credential|cookie|authorization|encrypted|bearer|jwt)/i;
+
+const DANGEROUS_PROTOTYPE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
 const MAX_SANITIZE_DEPTH = 32;
 
 export function isForbiddenExportKey(propertyName: string): boolean {
-  return FORBIDDEN_EXPORT_KEY_PATTERN.test(propertyName);
+  return (
+    DANGEROUS_PROTOTYPE_KEYS.has(propertyName) ||
+    FORBIDDEN_EXPORT_KEY_PATTERN.test(propertyName)
+  );
 }
 
 export interface SanitizeResult {
@@ -139,7 +145,13 @@ export function sanitizeExportSources(
       redactedFieldCount += 1;
       continue;
     }
-    const allowlist = allowedFields?.[trimmed];
+    if (Object.hasOwn(out, trimmed)) {
+      throw new RangeError(`Duplicate normalized source name: ${JSON.stringify(trimmed)}`);
+    }
+    const allowlist =
+      allowedFields !== undefined && Object.hasOwn(allowedFields, trimmed)
+        ? allowedFields[trimmed]
+        : undefined;
     const sanitized = sanitizeExportValue(payload, allowlist);
     out[trimmed] = sanitized.value;
     sourceNames.push(trimmed);
@@ -159,15 +171,21 @@ export function sanitizeExportSources(
  */
 export function findForbiddenExportKeys(value: unknown, prefix = ""): readonly string[] {
   const findings: string[] = [];
+  const seen = new Set<object>();
 
   function walk(node: unknown, path: string, depth: number): void {
     if (depth > MAX_SANITIZE_DEPTH || node === null || typeof node !== "object") {
       return;
     }
+    if (seen.has(node)) {
+      return;
+    }
+    seen.add(node);
     if (Array.isArray(node)) {
       for (let i = 0; i < node.length; i += 1) {
         walk(node[i], `${path}[${i}]`, depth + 1);
       }
+      seen.delete(node);
       return;
     }
     for (const [prop, child] of Object.entries(node)) {
@@ -177,6 +195,7 @@ export function findForbiddenExportKeys(value: unknown, prefix = ""): readonly s
       }
       walk(child, nextPath, depth + 1);
     }
+    seen.delete(node);
   }
 
   walk(value, prefix, 0);

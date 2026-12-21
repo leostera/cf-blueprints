@@ -96,8 +96,33 @@ function erasureTargetKey(requestId: string, target: string): TupleKey {
   return ["erasure_target", requestId, target];
 }
 
+function erasurePurgeKey(requestId: string): TupleKey {
+  return ["erasure_purge", requestId];
+}
+
 function receiptKey(receiptId: string): TupleKey {
   return ["receipt", receiptId];
+}
+
+interface StoredConsentRecord extends ConsentRecord {
+  readonly lastEventId?: string;
+}
+
+interface ErasurePurgeMeta {
+  readonly consentsRemoved: number;
+  readonly completedAt: number;
+}
+
+function toPublicConsent(record: StoredConsentRecord): ConsentRecord {
+  return {
+    subjectHash: record.subjectHash,
+    purpose: record.purpose,
+    policyVersion: record.policyVersion,
+    granted: record.granted,
+    createdAt: record.createdAt,
+    updatedAt: record.updatedAt,
+    eventCount: record.eventCount,
+  };
 }
 
 function receiptIdForRequest(requestId: string): string {
@@ -114,7 +139,7 @@ function generateId(prefix: string, nowMs: number): string {
   return `${prefix}_${nowMs}_${hex}`;
 }
 
-function toJsonConsent(record: ConsentRecord): JsonValue {
+function toJsonConsent(record: StoredConsentRecord): JsonValue {
   return {
     subjectHash: record.subjectHash,
     purpose: record.purpose,
@@ -123,10 +148,11 @@ function toJsonConsent(record: ConsentRecord): JsonValue {
     createdAt: record.createdAt,
     updatedAt: record.updatedAt,
     eventCount: record.eventCount,
+    ...(record.lastEventId === undefined ? {} : { lastEventId: record.lastEventId }),
   };
 }
 
-function decodeConsent(value: JsonValue | undefined): ConsentRecord | null {
+function decodeConsent(value: JsonValue | undefined): StoredConsentRecord | null {
   if (!isJsonObject(value)) return null;
   const subjectHash = value["subjectHash"];
   const purpose = value["purpose"];
@@ -135,6 +161,7 @@ function decodeConsent(value: JsonValue | undefined): ConsentRecord | null {
   const createdAt = value["createdAt"];
   const updatedAt = value["updatedAt"];
   const eventCount = value["eventCount"];
+  const lastEventId = value["lastEventId"];
   if (
     typeof subjectHash !== "string" ||
     typeof purpose !== "string" ||
@@ -151,7 +178,18 @@ function decodeConsent(value: JsonValue | undefined): ConsentRecord | null {
     createdAt: typeof createdAt === "number" ? createdAt : 0,
     updatedAt: typeof updatedAt === "number" ? updatedAt : 0,
     eventCount: typeof eventCount === "number" ? eventCount : 1,
+    ...(typeof lastEventId === "string" ? { lastEventId } : {}),
   };
+}
+
+function decodeErasurePurgeMeta(value: JsonValue | undefined): ErasurePurgeMeta | null {
+  if (!isJsonObject(value)) return null;
+  const consentsRemoved = value["consentsRemoved"];
+  const completedAt = value["completedAt"];
+  if (typeof consentsRemoved !== "number" || typeof completedAt !== "number") {
+    return null;
+  }
+  return { consentsRemoved, completedAt };
 }
 
 function toJsonConsentEvent(event: ConsentEventRecord): JsonValue {
@@ -356,7 +394,7 @@ async function readErasureTargets(
 
 async function removeAllByPrefix(table: KeystoneTableLike, prefix: TupleKey): Promise<number> {
   let removed = 0;
-  for (let round = 0; round < 20; round += 1) {
+  for (let round = 0; round < 200; round += 1) {
     // semguard: -typescript/no-await-in-loop -- bounded pagination loop deleting all rows under a prefix
     const scanned = await table.scan(prefix, { limit: 500, direction: "asc" });
     if (scanned.entries.length === 0) break;
@@ -365,7 +403,66 @@ async function removeAllByPrefix(table: KeystoneTableLike, prefix: TupleKey): Pr
     removed += scanned.entries.length;
     if (scanned.cursor === null && scanned.entries.length < 500) break;
   }
+  const remaining = await table.count(prefix);
+  if (remaining.count > 0) {
+    throw new Error(
+      `Failed to purge all rows under prefix ${JSON.stringify(prefix)}: ${remaining.count} remaining`,
+    );
+  }
   return removed;
+}
+
+async function findActiveErasureForSubject(
+  table: KeystoneTableLike,
+  subjectHash: string,
+  excludeRequestId: string,
+): Promise<string | null> {
+  const subjectRows = await table.scan(["dsar_by_subject", subjectHash], {
+    limit: 1000,
+    direction: "asc",
+  });
+  const candidateIds: string[] = [];
+  for (const entry of subjectRows.entries) {
+    if (!isJsonObject(entry.value)) continue;
+    const reqId = entry.value["requestId"];
+    const kind = entry.value["kind"];
+    if (typeof reqId === "string" && reqId !== excludeRequestId && kind === "erasure") {
+      candidateIds.push(reqId);
+    }
+  }
+  if (candidateIds.length === 0) return null;
+  const primaryRows = await Promise.all(candidateIds.map((id) => readDsarRequest(table, id)));
+  for (const row of primaryRows) {
+    if (row !== null && row.kind === "erasure" && row.status !== "completed") {
+      return row.requestId;
+    }
+  }
+  return null;
+}
+
+async function repairStatusIndexes(
+  table: KeystoneTableLike,
+  record: DsarRequestRecord,
+): Promise<void> {
+  const ops: Array<Promise<unknown>> = [
+    table.put(dsarBySubjectKey(record.subjectHash, record.requestId), {
+      requestId: record.requestId,
+      kind: record.kind,
+      status: record.status,
+      createdAt: record.createdAt,
+    }),
+    table.put(dsarByStatusKey(record.status, record.createdAt, record.requestId), {
+      requestId: record.requestId,
+      kind: record.kind,
+    }),
+  ];
+  if (record.status !== "pending") {
+    ops.push(table.rm(dsarByStatusKey("pending", record.createdAt, record.requestId)));
+  }
+  if (record.status !== "in_progress") {
+    ops.push(table.rm(dsarByStatusKey("in_progress", record.createdAt, record.requestId)));
+  }
+  await Promise.all(ops);
 }
 
 export function createGdprEngine(table: KeystoneTableLike): GdprServiceApi {
@@ -392,16 +489,6 @@ export function createGdprEngine(table: KeystoneTableLike): GdprServiceApi {
       const eventSeed = `${subjectHash}:${purpose}:${policyVersion}:${input.granted ? "1" : "0"}:${nowMs}`;
       const eventId = `ce_${(await sha256Hex(eventSeed)).slice(0, 16)}`;
 
-      const consent: ConsentRecord = {
-        subjectHash,
-        purpose,
-        policyVersion,
-        granted: input.granted,
-        createdAt: existing?.createdAt ?? nowMs,
-        updatedAt: nowMs,
-        eventCount: (existing?.eventCount ?? 0) + 1,
-      };
-
       const event: ConsentEventRecord = {
         eventId,
         subjectHash,
@@ -411,12 +498,28 @@ export function createGdprEngine(table: KeystoneTableLike): GdprServiceApi {
         recordedAt: nowMs,
       };
 
-      await Promise.all([
-        table.put(consentKey(subjectHash, purpose), toJsonConsent(consent)),
-        table.put(consentLogKey(subjectHash, nowMs, eventId), toJsonConsentEvent(event)),
-      ]);
+      // Idempotent exact-event retry: do not double-count `eventCount` when the exact same event is retried.
+      if (existing !== null && existing.lastEventId === eventId) {
+        await table.put(consentLogKey(subjectHash, nowMs, eventId), toJsonConsentEvent(event));
+        return { consent: toPublicConsent(existing), event };
+      }
 
-      return { consent, event };
+      const consent: StoredConsentRecord = {
+        subjectHash,
+        purpose,
+        policyVersion,
+        granted: input.granted,
+        createdAt: existing?.createdAt ?? nowMs,
+        updatedAt: existing === null ? nowMs : Math.max(existing.updatedAt, nowMs),
+        eventCount: (existing?.eventCount ?? 0) + 1,
+        lastEventId: eventId,
+      };
+
+      // Write immutable audit log FIRST so a mid-write crash before `consent` never inflates `eventCount`.
+      await table.put(consentLogKey(subjectHash, nowMs, eventId), toJsonConsentEvent(event));
+      await table.put(consentKey(subjectHash, purpose), toJsonConsent(consent));
+
+      return { consent: toPublicConsent(consent), event };
     },
 
     async getConsents(input: GetConsentsInput): Promise<GetConsentsResult> {
@@ -431,7 +534,7 @@ export function createGdprEngine(table: KeystoneTableLike): GdprServiceApi {
       const consents: ConsentRecord[] = [];
       for (const entry of scanned.entries) {
         const decoded = decodeConsent(entry.value);
-        if (decoded !== null) consents.push(decoded);
+        if (decoded !== null) consents.push(toPublicConsent(decoded));
       }
       return { subjectHash, consents, historyCount: logCount.count };
     },
@@ -443,6 +546,17 @@ export function createGdprEngine(table: KeystoneTableLike): GdprServiceApi {
         input.requestId === undefined
           ? generateId("dsar_export", nowMs)
           : parseRequestId(input.requestId);
+
+      // Guard against clobbering an existing erasure or another subject's requestId.
+      const existing = await readDsarRequest(table, requestId);
+      if (
+        existing !== null &&
+        (existing.kind !== "export" || existing.subjectHash !== subjectHash)
+      ) {
+        throw new RangeError(
+          `DSAR requestId "${requestId}" already exists with different parameters`,
+        );
+      }
 
       const sanitized = sanitizeExportSources(input.sources, input.allowedFields);
       const consentsRes = await table.scan(["consent", subjectHash], {
@@ -463,6 +577,7 @@ export function createGdprEngine(table: KeystoneTableLike): GdprServiceApi {
         });
       }
 
+      const createdAt = existing?.createdAt ?? nowMs;
       const exportedAt = new Date(nowMs).toISOString();
       const checksumPayload: JsonValue = {
         schemaVersion: 1,
@@ -493,26 +608,16 @@ export function createGdprEngine(table: KeystoneTableLike): GdprServiceApi {
         subjectHash,
         status: "completed",
         targets: sanitized.sourceNames,
-        createdAt: nowMs,
-        updatedAt: nowMs,
-        completedAt: nowMs,
+        createdAt,
+        updatedAt: Math.max(createdAt, nowMs),
+        completedAt: Math.max(createdAt, nowMs),
         receiptId: null,
         exportChecksum: checksum,
       };
 
-      await Promise.all([
-        table.put(dsarKey(requestId), toJsonDsarRequest(record)),
-        table.put(dsarBySubjectKey(subjectHash, requestId), {
-          requestId,
-          kind: "export",
-          status: "completed",
-          createdAt: nowMs,
-        }),
-        table.put(dsarByStatusKey("completed", nowMs, requestId), {
-          requestId,
-          kind: "export",
-        }),
-      ]);
+      // Write primary record BEFORE secondary indexes so retries preserve `createdAt` cleanly.
+      await table.put(dsarKey(requestId), toJsonDsarRequest(record));
+      await repairStatusIndexes(table, record);
 
       return {
         schemaVersion: 1,
@@ -535,6 +640,18 @@ export function createGdprEngine(table: KeystoneTableLike): GdprServiceApi {
           ? generateId("dsar_erasure", nowMs)
           : parseRequestId(input.requestId);
 
+      // Mutual-exclusion invariant: at most one active (pending / in_progress) erasure per subject.
+      const conflictingActiveId = await findActiveErasureForSubject(
+        table,
+        subjectHash,
+        requestId,
+      );
+      if (conflictingActiveId !== null) {
+        throw new RangeError(
+          `Subject already has an active erasure request: "${conflictingActiveId}"`,
+        );
+      }
+
       const existing = await readDsarRequest(table, requestId);
       if (existing !== null) {
         if (
@@ -551,18 +668,7 @@ export function createGdprEngine(table: KeystoneTableLike): GdprServiceApi {
           targets.map((target) => table.get(erasureTargetKey(requestId, target))),
         );
         const targetRecords: ErasureTargetRecord[] = [];
-        const repairWrites: Array<Promise<unknown>> = [
-          table.put(dsarBySubjectKey(subjectHash, requestId), {
-            requestId,
-            kind: "erasure",
-            status: existing.status,
-            createdAt: existing.createdAt,
-          }),
-          table.put(dsarByStatusKey(existing.status, existing.createdAt, requestId), {
-            requestId,
-            kind: "erasure",
-          }),
-        ];
+        const targetRepairWrites: Array<Promise<unknown>> = [];
         for (let i = 0; i < targets.length; i += 1) {
           const targetName = targets[i];
           const row = existingTargets[i];
@@ -579,12 +685,15 @@ export function createGdprEngine(table: KeystoneTableLike): GdprServiceApi {
               erasedAt: null,
             };
             targetRecords.push(pendingRow);
-            repairWrites.push(
+            targetRepairWrites.push(
               table.put(erasureTargetKey(requestId, targetName), toJsonErasureTarget(pendingRow)),
             );
           }
         }
-        await Promise.all(repairWrites);
+        if (targetRepairWrites.length > 0) {
+          await Promise.all(targetRepairWrites);
+        }
+        await repairStatusIndexes(table, existing);
         return { request: existing, targets: targetRecords, alreadyExists: true };
       }
 
@@ -633,20 +742,12 @@ export function createGdprEngine(table: KeystoneTableLike): GdprServiceApi {
         exportChecksum: null,
       };
 
-      await Promise.all([
-        ...targetWrites,
-        table.put(dsarKey(requestId), toJsonDsarRequest(record)),
-        table.put(dsarBySubjectKey(subjectHash, requestId), {
-          requestId,
-          kind: "erasure",
-          status: initialStatus,
-          createdAt: nowMs,
-        }),
-        table.put(dsarByStatusKey(initialStatus, nowMs, requestId), {
-          requestId,
-          kind: "erasure",
-        }),
-      ]);
+      // Write targets -> primary DSAR record -> secondary indexes in strict dependency order.
+      if (targetWrites.length > 0) {
+        await Promise.all(targetWrites);
+      }
+      await table.put(dsarKey(requestId), toJsonDsarRequest(record));
+      await repairStatusIndexes(table, record);
 
       return { request: record, targets: targetRecords, alreadyExists: false };
     },
@@ -673,6 +774,7 @@ export function createGdprEngine(table: KeystoneTableLike): GdprServiceApi {
 
       // Idempotency invariant: once completed, a retry never regresses status back to in_progress.
       if (existing.status === "completed") {
+        await repairStatusIndexes(table, existing);
         const targetRecord: ErasureTargetRecord =
           existingTarget !== null && existingTarget.status === "erased"
             ? existingTarget
@@ -702,35 +804,16 @@ export function createGdprEngine(table: KeystoneTableLike): GdprServiceApi {
               erasedAt: nowMs,
             };
 
-      const nextRequest: DsarRequestRecord =
-        existing.status === "pending"
-          ? {
-              ...existing,
-              status: "in_progress",
-              updatedAt: nowMs,
-            }
-          : {
-              ...existing,
-              updatedAt: Math.max(existing.updatedAt, nowMs),
-            };
+      const nextRequest: DsarRequestRecord = {
+        ...existing,
+        status: "in_progress",
+        updatedAt: Math.max(existing.updatedAt, nowMs),
+      };
 
-      const writes: Array<Promise<unknown>> = [
-        table.put(erasureTargetKey(requestId, target), toJsonErasureTarget(targetRecord)),
-        table.put(dsarKey(requestId), toJsonDsarRequest(nextRequest)),
-        table.put(dsarBySubjectKey(existing.subjectHash, requestId), {
-          requestId,
-          kind: "erasure",
-          status: nextRequest.status,
-          createdAt: existing.createdAt,
-        }),
-        table.put(dsarByStatusKey("in_progress", existing.createdAt, requestId), {
-          requestId,
-          kind: "erasure",
-        }),
-        table.rm(dsarByStatusKey("pending", existing.createdAt, requestId)),
-      ];
-
-      await Promise.all(writes);
+      // Write target row -> primary DSAR record -> secondary indexes in strict dependency order.
+      await table.put(erasureTargetKey(requestId, target), toJsonErasureTarget(targetRecord));
+      await table.put(dsarKey(requestId), toJsonDsarRequest(nextRequest));
+      await repairStatusIndexes(table, nextRequest);
 
       const allTargets = await readErasureTargets(table, requestId, existing.targets);
       const remainingTargets = allTargets
@@ -754,6 +837,23 @@ export function createGdprEngine(table: KeystoneTableLike): GdprServiceApi {
         throw new RangeError(`Unknown erasure requestId: ${JSON.stringify(requestId)}`);
       }
 
+      const receiptId = existing.receiptId ?? receiptIdForRequest(requestId);
+      const existingReceipt = await readReceipt(table, receiptId);
+
+      // Idempotent post-completion retry: repair secondary indexes ONLY — never wipe consents
+      // recorded by the subject AFTER this erasure already completed.
+      if (existing.status === "completed" && existingReceipt !== null) {
+        await Promise.all([
+          repairStatusIndexes(table, existing),
+          table.rm(erasurePurgeKey(requestId)),
+        ]);
+        return {
+          request: existing,
+          receipt: existingReceipt,
+          alreadyCompleted: true,
+        };
+      }
+
       // Completeness invariant: EVERY target must be erased before completion is allowed.
       const allTargets = await readErasureTargets(table, requestId, existing.targets);
       const pendingTargets = allTargets
@@ -765,19 +865,43 @@ export function createGdprEngine(table: KeystoneTableLike): GdprServiceApi {
         );
       }
 
-      const receiptId = existing.receiptId ?? receiptIdForRequest(requestId);
-      const existingReceipt = await readReceipt(table, receiptId);
+      // Phase 1: Durable pre-purge snapshot so a crash mid-purge preserves `consentsRemoved` & `completedAt`.
+      let purgeMeta: ErasurePurgeMeta | null = null;
+      if (existingReceipt === null) {
+        const metaRes = await table.get(erasurePurgeKey(requestId));
+        purgeMeta = metaRes.found ? decodeErasurePurgeMeta(metaRes.value) : null;
+        if (purgeMeta === null) {
+          const initialConsents = await table.count(["consent", existing.subjectHash]);
+          purgeMeta = {
+            consentsRemoved: initialConsents.count,
+            completedAt: Math.max(existing.createdAt, existing.updatedAt, nowMs),
+          };
+          await table.put(erasurePurgeKey(requestId), {
+            consentsRemoved: purgeMeta.consentsRemoved,
+            completedAt: purgeMeta.completedAt,
+          });
+        }
+      }
 
-      // Zero-PII invariant: purge all consent & consent_log rows for this subjectHash.
+      // Phase 2: Zero-PII invariant — purge ALL consent & consent_log rows (including late consents
+      // written while erasure was pending/in_progress) and verify zero rows remain.
       const [consentsDeleted] = await Promise.all([
         removeAllByPrefix(table, ["consent", existing.subjectHash]),
         removeAllByPrefix(table, ["consent_log", existing.subjectHash]),
       ]);
 
       const completedAt =
-        existingReceipt?.completedAt ?? existing.completedAt ?? nowMs;
+        existingReceipt?.completedAt ??
+        existing.completedAt ??
+        purgeMeta?.completedAt ??
+        Math.max(existing.createdAt, existing.updatedAt, nowMs);
 
-      // Immutable non-PII deletion receipt (SHA-256 subjectHash + timestamps + erased targets only).
+      const consentsRemoved =
+        existingReceipt !== null
+          ? existingReceipt.consentsRemoved
+          : Math.max(purgeMeta?.consentsRemoved ?? 0, consentsDeleted);
+
+      // Phase 3: Immutable non-PII deletion receipt (SHA-256 subjectHash + timestamps + erased targets only).
       const receipt: ErasureReceiptRecord =
         existingReceipt !== null
           ? existingReceipt
@@ -788,41 +912,29 @@ export function createGdprEngine(table: KeystoneTableLike): GdprServiceApi {
               requestedAt: existing.createdAt,
               completedAt,
               erasedTargets: [...existing.targets],
-              consentsRemoved: consentsDeleted,
+              consentsRemoved,
             };
-
-      const alreadyCompleted =
-        existing.status === "completed" && existingReceipt !== null;
 
       const completedRequest: DsarRequestRecord = {
         ...existing,
         status: "completed",
-        updatedAt: alreadyCompleted ? existing.updatedAt : completedAt,
+        updatedAt: completedAt,
         completedAt,
         receiptId,
       };
 
+      // Write receipt -> primary DSAR record -> secondary indexes + purge-meta cleanup.
+      await table.put(receiptKey(receiptId), toJsonReceipt(receipt));
+      await table.put(dsarKey(requestId), toJsonDsarRequest(completedRequest));
       await Promise.all([
-        table.put(receiptKey(receiptId), toJsonReceipt(receipt)),
-        table.put(dsarKey(requestId), toJsonDsarRequest(completedRequest)),
-        table.put(dsarBySubjectKey(existing.subjectHash, requestId), {
-          requestId,
-          kind: "erasure",
-          status: "completed",
-          createdAt: existing.createdAt,
-        }),
-        table.put(dsarByStatusKey("completed", existing.createdAt, requestId), {
-          requestId,
-          kind: "erasure",
-        }),
-        table.rm(dsarByStatusKey("pending", existing.createdAt, requestId)),
-        table.rm(dsarByStatusKey("in_progress", existing.createdAt, requestId)),
+        repairStatusIndexes(table, completedRequest),
+        table.rm(erasurePurgeKey(requestId)),
       ]);
 
       return {
         request: completedRequest,
         receipt,
-        alreadyCompleted,
+        alreadyCompleted: false,
       };
     },
 
@@ -866,7 +978,7 @@ export function createGdprEngine(table: KeystoneTableLike): GdprServiceApi {
         const rows = await Promise.all(requestIds.map((id) => readDsarRequest(table, id)));
         const out: DsarRequestRecord[] = [];
         for (const row of rows) {
-          if (row !== null) out.push(row);
+          if (row !== null && row.status === status) out.push(row);
         }
         return out;
       }

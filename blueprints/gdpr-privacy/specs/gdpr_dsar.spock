@@ -1,65 +1,87 @@
 // Formal specification of GDPR Privacy DSAR, Consent, Export & Erasure invariants:
-// 1. Consent version monotonicity: recording consent for a purpose can NEVER downgrade
-//    policyVersion to an older version while consent exists.
-// 2. Erasure completeness: completeErasure can NEVER complete until EVERY registered
-//    target (auth, waitlist) has been marked erased.
-// 3. Zero PII retained after completion: once erasure completes, zero consent records
-//    remain for the subject AND the erasure receipt contains zero PII.
-// 4. Secret-free Art. 20 export: buildPortableExport NEVER emits any property matching
-//    password / secret / token / hash / key / credential / cookie / authorization / encrypted.
-// 5. Idempotent retry safety: retrying startErasure, recordTargetErased, or completeErasure
-//    never regresses erasure status or corrupts secondary indexes / receipts.
+// 1. Consent version monotonicity: recording consent for a purpose NEVER downgrades
+//    `consent_version` below `high_water_version` while consent exists.
+// 2. Erasure completeness: `complete_erasure` NEVER transitions to `Completed` until
+//    EVERY registered target (`auth`, `waitlist`) is `TargetErased`.
+// 3. Zero PII retained by erasure completion: completing erasure purges ALL `consent`
+//    and `consent_log` rows (including late consents recorded during `Pending` or
+//    `InProgress`) and emits a receipt with `receipt_pii_fields == 0`.
+// 4. Post-erasure consent preservation on retry: if a subject records fresh consent
+//    AFTER erasure completed (`reconsented_after_erasure`), an idempotent retry of
+//    `complete_erasure` NEVER wipes their new consents or consent_log.
+// 5. Mutual exclusion on active erasures: at most ONE active (`Pending` or `InProgress`)
+//    erasure request may exist for a subject at any time.
+// 6. Secret-free Art. 20 export: `secret_fields_emitted == 0` across all exports.
+// 7. Secondary-index conservation & idempotent retries: exact count agreement across
+//    `dsar`, `dsar_by_status` (`pending`, `in_progress`, `completed`), and `receipt`.
 
 const ENFORCE_CONSENT_MONOTONICITY: Bool;
 const REQUIRE_ALL_TARGETS: Bool;
 const PURGE_PII_ON_COMPLETION: Bool;
+const PRESERVE_POST_ERASURE_CONSENT: Bool;
+const REJECT_CONCURRENT_ERASURE: Bool;
 const STRIP_EXPORT_SECRETS: Bool;
 const IDEMPOTENT_RETRY: Bool;
+const MAX_CONSENT_LOG: Int;
+const MAX_EXPORTS: Int;
 
 type ErasureStatus = | Absent | Pending | InProgress | Completed
 type TargetStatus = | TargetPending | TargetErased
-type PolicyVersion = 0..=3;
-type ConsentCount = 0..=1;
 
 struct State {
-    consent_version: PolicyVersion,
-    consent_rows: ConsentCount,
+    // Structural consent state (unbounded Ints in proof_fixed).
+    consent_version: Int,
+    high_water_version: Int,
+    consent_rows: Int,
+    consent_log_rows: Int,
+
+    // Structural Art. 17 erasure state.
     erasure_status: ErasureStatus,
     target_auth: TargetStatus,
     target_waitlist: TargetStatus,
-    receipt_issued: Bool,
-    receipt_has_pii: Bool,
-    export_performed: Bool,
-    // Safety & storage-consistency flags tracked across all reachable transitions.
-    consent_downgraded: Bool,
-    premature_completion: Bool,
-    export_leaked_secret: Bool,
-    retry_regressed: Bool,
-    index_consistent: Bool,
+    reconsented_after_erasure: Bool,
+    receipt_count: Int,
+    receipt_pii_fields: Int,
+    active_erasures: Int,
+
+    // Structural Art. 20 export state (unbounded Ints in proof_fixed).
+    exports_completed: Int,
+    secret_fields_emitted: Int,
+
+    // Structural DSAR primary table & secondary status index counters.
+    idx_pending: Int,
+    idx_in_progress: Int,
+    idx_completed: Int,
+    total_requests: Int,
 }
 
 impl State {
     action init() -> State {
         State {
             consent_version: 0,
+            high_water_version: 0,
             consent_rows: 0,
+            consent_log_rows: 0,
             erasure_status: Absent,
             target_auth: TargetPending,
             target_waitlist: TargetPending,
-            receipt_issued: false,
-            receipt_has_pii: false,
-            export_performed: false,
-            consent_downgraded: false,
-            premature_completion: false,
-            export_leaked_secret: false,
-            retry_regressed: false,
-            index_consistent: true,
+            reconsented_after_erasure: false,
+            receipt_count: 0,
+            receipt_pii_fields: 0,
+            active_erasures: 0,
+            exports_completed: 0,
+            secret_fields_emitted: 0,
+            idx_pending: 0,
+            idx_in_progress: 0,
+            idx_completed: 0,
+            total_requests: 0,
         }
     }
 
-    // Record consent at policyVersion = 1.
+    // Record consent at policyVersion = 1 (allowed in ANY erasure state, including Pending, InProgress, and post-Completed re-consent).
     action record_consent_v1(self) -> State {
-        require self.erasure_status != Completed;
+        require self.consent_log_rows < MAX_CONSENT_LOG;
+        let next_reconsented = self.reconsented_after_erasure || self.erasure_status == Completed;
         if self.consent_version > 1 {
             if ENFORCE_CONSENT_MONOTONICITY {
                 self
@@ -68,21 +90,27 @@ impl State {
                     ..self,
                     consent_version: 1,
                     consent_rows: 1,
-                    consent_downgraded: true,
+                    consent_log_rows: self.consent_log_rows + 1,
+                    reconsented_after_erasure: next_reconsented,
                 }
             }
         } else {
+            let next_hw = if self.high_water_version > 1 { self.high_water_version } else { 1 };
             Self {
                 ..self,
                 consent_version: 1,
+                high_water_version: next_hw,
                 consent_rows: 1,
+                consent_log_rows: self.consent_log_rows + 1,
+                reconsented_after_erasure: next_reconsented,
             }
         }
     }
 
     // Record consent at policyVersion = 2.
     action record_consent_v2(self) -> State {
-        require self.erasure_status != Completed;
+        require self.consent_log_rows < MAX_CONSENT_LOG;
+        let next_reconsented = self.reconsented_after_erasure || self.erasure_status == Completed;
         if self.consent_version > 2 {
             if ENFORCE_CONSENT_MONOTONICITY {
                 self
@@ -91,34 +119,62 @@ impl State {
                     ..self,
                     consent_version: 2,
                     consent_rows: 1,
-                    consent_downgraded: true,
+                    consent_log_rows: self.consent_log_rows + 1,
+                    reconsented_after_erasure: next_reconsented,
                 }
             }
         } else {
+            let next_hw = if self.high_water_version > 2 { self.high_water_version } else { 2 };
             Self {
                 ..self,
                 consent_version: 2,
+                high_water_version: next_hw,
                 consent_rows: 1,
+                consent_log_rows: self.consent_log_rows + 1,
+                reconsented_after_erasure: next_reconsented,
             }
         }
     }
 
     // Record consent at policyVersion = 3.
     action record_consent_v3(self) -> State {
-        require self.erasure_status != Completed;
-        Self {
-            ..self,
-            consent_version: 3,
-            consent_rows: 1,
+        require self.consent_log_rows < MAX_CONSENT_LOG;
+        let next_reconsented = self.reconsented_after_erasure || self.erasure_status == Completed;
+        if self.consent_version > 3 {
+            if ENFORCE_CONSENT_MONOTONICITY {
+                self
+            } else {
+                Self {
+                    ..self,
+                    consent_version: 3,
+                    consent_rows: 1,
+                    consent_log_rows: self.consent_log_rows + 1,
+                    reconsented_after_erasure: next_reconsented,
+                }
+            }
+        } else {
+            let next_hw = if self.high_water_version > 3 { self.high_water_version } else { 3 };
+            Self {
+                ..self,
+                consent_version: 3,
+                high_water_version: next_hw,
+                consent_rows: 1,
+                consent_log_rows: self.consent_log_rows + 1,
+                reconsented_after_erasure: next_reconsented,
+            }
         }
     }
 
-    // Art. 20 portable JSON export with nested secret fields in input sources.
+    // Art. 20 portable JSON export with adversarial nested secret fields in input sources.
     action export_data(self) -> State {
+        require self.exports_completed < MAX_EXPORTS;
+        let leaked = if STRIP_EXPORT_SECRETS { 0 } else { 1 };
         Self {
             ..self,
-            export_performed: true,
-            export_leaked_secret: self.export_leaked_secret || !STRIP_EXPORT_SECRETS,
+            exports_completed: self.exports_completed + 1,
+            secret_fields_emitted: self.secret_fields_emitted + leaked,
+            idx_completed: self.idx_completed + 1,
+            total_requests: self.total_requests + 1,
         }
     }
 
@@ -130,17 +186,39 @@ impl State {
                 erasure_status: Pending,
                 target_auth: TargetPending,
                 target_waitlist: TargetPending,
+                active_erasures: self.active_erasures + 1,
+                idx_pending: self.idx_pending + 1,
+                total_requests: self.total_requests + 1,
             }
         } else if IDEMPOTENT_RETRY {
             self
         } else if self.erasure_status == Completed {
+            // Bug model: non-idempotent start_erasure regresses Completed -> Pending.
             Self {
                 ..self,
                 erasure_status: Pending,
-                retry_regressed: true,
+                active_erasures: self.active_erasures + 1,
+                idx_pending: self.idx_pending + 1,
+                idx_completed: self.idx_completed - 1,
             }
         } else {
             self
+        }
+    }
+
+    // Attempt to start a SECOND erasure with a different requestId while one is already active.
+    action start_concurrent_erasure(self) -> State {
+        require self.erasure_status == Pending || self.erasure_status == InProgress;
+        if REJECT_CONCURRENT_ERASURE {
+            self
+        } else {
+            // Bug model: permits a second concurrent active erasure for the same subject.
+            Self {
+                ..self,
+                active_erasures: self.active_erasures + 1,
+                idx_pending: self.idx_pending + 1,
+                total_requests: self.total_requests + 1,
+            }
         }
     }
 
@@ -154,13 +232,22 @@ impl State {
                 Self {
                     ..self,
                     erasure_status: InProgress,
-                    retry_regressed: true,
+                    active_erasures: self.active_erasures + 1,
+                    idx_in_progress: self.idx_in_progress + 1,
+                    idx_completed: self.idx_completed - 1,
                 }
+            }
+        } else if self.erasure_status == Pending {
+            Self {
+                ..self,
+                erasure_status: InProgress,
+                target_auth: TargetErased,
+                idx_pending: self.idx_pending - 1,
+                idx_in_progress: self.idx_in_progress + 1,
             }
         } else {
             Self {
                 ..self,
-                erasure_status: InProgress,
                 target_auth: TargetErased,
             }
         }
@@ -176,44 +263,78 @@ impl State {
                 Self {
                     ..self,
                     erasure_status: InProgress,
-                    retry_regressed: true,
+                    active_erasures: self.active_erasures + 1,
+                    idx_in_progress: self.idx_in_progress + 1,
+                    idx_completed: self.idx_completed - 1,
                 }
+            }
+        } else if self.erasure_status == Pending {
+            Self {
+                ..self,
+                erasure_status: InProgress,
+                target_waitlist: TargetErased,
+                idx_pending: self.idx_pending - 1,
+                idx_in_progress: self.idx_in_progress + 1,
             }
         } else {
             Self {
                 ..self,
-                erasure_status: InProgress,
                 target_waitlist: TargetErased,
             }
         }
     }
 
-    // Finalize Art. 17 erasure: requires all targets erased, purges consents, emits non-PII receipt.
+    // Finalize Art. 17 erasure: requires all targets erased, purges all consents & logs
+    // (including late consents recorded during Pending/InProgress), emits non-PII receipt,
+    // and preserves post-erasure consents on idempotent retry after Completed.
     action complete_erasure(self) -> State {
         require self.erasure_status != Absent;
         let all_erased = self.target_auth == TargetErased && self.target_waitlist == TargetErased;
 
         if self.erasure_status == Completed {
-            self
+            if PRESERVE_POST_ERASURE_CONSENT {
+                self
+            } else {
+                // Bug model: idempotent retry after completion wipes fresh post-erasure consents!
+                Self {
+                    ..self,
+                    consent_version: 0,
+                    high_water_version: 0,
+                    consent_rows: 0,
+                    consent_log_rows: 0,
+                }
+            }
         } else if all_erased || !REQUIRE_ALL_TARGETS {
-            let premature = !all_erased;
+            let next_pending = if self.erasure_status == Pending { self.idx_pending - 1 } else { self.idx_pending };
+            let next_in_prog = if self.erasure_status == InProgress { self.idx_in_progress - 1 } else { self.idx_in_progress };
             if PURGE_PII_ON_COMPLETION {
                 Self {
                     ..self,
                     erasure_status: Completed,
-                    consent_rows: 0,
                     consent_version: 0,
-                    receipt_issued: true,
-                    receipt_has_pii: false,
-                    premature_completion: self.premature_completion || premature,
+                    high_water_version: 0,
+                    consent_rows: 0,
+                    consent_log_rows: 0,
+                    reconsented_after_erasure: false,
+                    receipt_count: 1,
+                    receipt_pii_fields: 0,
+                    active_erasures: self.active_erasures - 1,
+                    idx_pending: next_pending,
+                    idx_in_progress: next_in_prog,
+                    idx_completed: self.idx_completed + 1,
                 }
             } else {
+                // Bug model: fails to purge consents/logs and leaks PII into receipt.
                 Self {
                     ..self,
                     erasure_status: Completed,
-                    receipt_issued: true,
-                    receipt_has_pii: true,
-                    premature_completion: self.premature_completion || premature,
+                    reconsented_after_erasure: false,
+                    receipt_count: 1,
+                    receipt_pii_fields: 1,
+                    active_erasures: self.active_erasures - 1,
+                    idx_pending: next_pending,
+                    idx_in_progress: next_in_prog,
+                    idx_completed: self.idx_completed + 1,
                 }
             }
         } else {
@@ -229,39 +350,102 @@ impl State {
             self.record_consent_v3(),
             self.export_data(),
             self.start_erasure(),
+            self.start_concurrent_erasure(),
             self.erase_target_auth(),
             self.erase_target_waitlist(),
             self.complete_erasure(),
         }
     }
 
+    // 1. Structural consent version monotonicity (no ghost flag).
     fn consent_version_is_monotonic(self) -> Bool {
-        !self.consent_downgraded
+        self.consent_version >= self.high_water_version && self.high_water_version >= 0
     }
 
+    // 2. Structural erasure completeness: Completed implies every target erased and receipt issued.
     fn erasure_requires_all_targets(self) -> Bool {
-        !self.premature_completion
-            && (if self.erasure_status == Completed {
-                self.target_auth == TargetErased && self.target_waitlist == TargetErased
-            } else {
-                true
-            })
+        (self.erasure_status == Completed ==> (
+            self.target_auth == TargetErased
+                && self.target_waitlist == TargetErased
+                && self.receipt_count == 1
+        ))
+        && (self.erasure_status == Absent ==> (
+            self.target_auth == TargetPending
+                && self.target_waitlist == TargetPending
+                && self.receipt_count == 0
+        ))
+        && (self.erasure_status == Pending ==> (
+            self.target_auth == TargetPending
+                && self.target_waitlist == TargetPending
+                && self.receipt_count == 0
+        ))
+        && (self.erasure_status == InProgress ==> self.receipt_count == 0)
     }
 
+    // 3. Structural zero-PII after completion: no consent/log rows survive completion, and zero PII in receipt.
     fn zero_pii_retained_after_completion(self) -> Bool {
-        if self.erasure_status == Completed {
-            self.consent_rows == 0 && self.receipt_issued && !self.receipt_has_pii
-        } else {
-            !self.receipt_has_pii
-        }
+        self.receipt_pii_fields == 0
+            && ((self.erasure_status == Completed && !self.reconsented_after_erasure) ==> (
+                self.consent_rows == 0
+                    && self.consent_log_rows == 0
+                    && self.consent_version == 0
+                    && self.high_water_version == 0
+                    && self.receipt_count == 1
+            ))
     }
 
+    // 4. Structural post-erasure consent preservation: idempotent retries never wipe post-erasure re-consent.
+    fn post_erasure_consent_preserved(self) -> Bool {
+        self.reconsented_after_erasure ==> (
+            self.erasure_status == Completed
+                && self.consent_rows == 1
+                && self.consent_log_rows >= 1
+                && self.consent_version >= 1
+        )
+    }
+
+    // 5. Structural mutual exclusion: at most one active erasure per subject.
+    fn at_most_one_active_erasure(self) -> Bool {
+        self.active_erasures == (if self.erasure_status == Pending || self.erasure_status == InProgress { 1 } else { 0 })
+    }
+
+    // 6. Structural secret-free Art. 20 exports.
     fn export_is_secret_free(self) -> Bool {
-        !self.export_leaked_secret
+        self.secret_fields_emitted == 0 && self.exports_completed >= 0
     }
 
-    fn retries_are_idempotent(self) -> Bool {
-        !self.retry_regressed && self.index_consistent
+    // 7. Structural secondary-index & DSAR table conservation law (replaces dead index_consistent flag).
+    fn secondary_indexes_conserved(self) -> Bool {
+        let expect_pending = if self.erasure_status == Pending { 1 } else { 0 };
+        let expect_in_prog = if self.erasure_status == InProgress { 1 } else { 0 };
+        let expect_completed = self.exports_completed + (if self.erasure_status == Completed { 1 } else { 0 });
+        self.idx_pending == expect_pending
+            && self.idx_in_progress == expect_in_prog
+            && self.idx_completed == expect_completed
+            && self.total_requests == self.idx_pending + self.idx_in_progress + self.idx_completed
+            && self.receipt_count == (if self.erasure_status == Completed { 1 } else { 0 })
+    }
+
+    // Inductive strengthening lemma linking consent rows, log rows, and version bounds.
+    fn consent_shape(self) -> Bool {
+        (self.consent_rows == 0 || self.consent_rows == 1)
+            && self.consent_log_rows >= 0
+            && (self.consent_rows == 0 ==> (
+                self.consent_log_rows == 0
+                    && self.consent_version == 0
+                    && self.high_water_version == 0
+            ))
+            && (self.consent_rows == 1 ==> (
+                self.consent_log_rows >= 1
+                    && self.consent_version >= 1
+                    && self.high_water_version >= 1
+            ))
+            && self.consent_version == self.high_water_version
+            && (self.reconsented_after_erasure ==> self.erasure_status == Completed)
+    }
+    // Symbolic parameter assumptions for unbounded inductive proof.
+    fn positive_bounds() -> Bool {
+        MAX_CONSENT_LOG >= 1 && MAX_EXPORTS >= 1
     }
 }
 
@@ -269,16 +453,66 @@ model fixed {
     const ENFORCE_CONSENT_MONOTONICITY = true;
     const REQUIRE_ALL_TARGETS = true;
     const PURGE_PII_ON_COMPLETION = true;
+    const PRESERVE_POST_ERASURE_CONSENT = true;
+    const REJECT_CONCURRENT_ERASURE = true;
     const STRIP_EXPORT_SECRETS = true;
     const IDEMPOTENT_RETRY = true;
+    const MAX_CONSENT_LOG = 4;
+    const MAX_EXPORTS = 3;
     init = State::init;
     next = State::next;
     invariants = [
         State::consent_version_is_monotonic,
         State::erasure_requires_all_targets,
         State::zero_pii_retained_after_completion,
+        State::post_erasure_consent_preserved,
+        State::at_most_one_active_erasure,
         State::export_is_secret_free,
-        State::retries_are_idempotent,
+        State::secondary_indexes_conserved,
+    ];
+    inductive = [
+        State::consent_version_is_monotonic,
+        State::erasure_requires_all_targets,
+        State::zero_pii_retained_after_completion,
+        State::post_erasure_consent_preserved,
+        State::at_most_one_active_erasure,
+        State::export_is_secret_free,
+        State::secondary_indexes_conserved,
+        State::consent_shape,
+    ];
+    deadlock = false;
+}
+
+// Unbounded inductive proof model: MAX_CONSENT_LOG and MAX_EXPORTS are symbolic positive Ints.
+model proof_fixed {
+    const ENFORCE_CONSENT_MONOTONICITY = true;
+    const REQUIRE_ALL_TARGETS = true;
+    const PURGE_PII_ON_COMPLETION = true;
+    const PRESERVE_POST_ERASURE_CONSENT = true;
+    const REJECT_CONCURRENT_ERASURE = true;
+    const STRIP_EXPORT_SECRETS = true;
+    const IDEMPOTENT_RETRY = true;
+    assumptions = [State::positive_bounds];
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::consent_version_is_monotonic,
+        State::erasure_requires_all_targets,
+        State::zero_pii_retained_after_completion,
+        State::post_erasure_consent_preserved,
+        State::at_most_one_active_erasure,
+        State::export_is_secret_free,
+        State::secondary_indexes_conserved,
+    ];
+    inductive = [
+        State::consent_version_is_monotonic,
+        State::erasure_requires_all_targets,
+        State::zero_pii_retained_after_completion,
+        State::post_erasure_consent_preserved,
+        State::at_most_one_active_erasure,
+        State::export_is_secret_free,
+        State::secondary_indexes_conserved,
+        State::consent_shape,
     ];
     deadlock = false;
 }
@@ -286,31 +520,51 @@ model fixed {
 model bug_consent_version_downgrade {
     ..fixed;
     const ENFORCE_CONSENT_MONOTONICITY = false;
+    inductive = [];
     expect = invariant(State::consent_version_is_monotonic);
 }
 
 model bug_premature_erasure_completion {
     ..fixed;
     const REQUIRE_ALL_TARGETS = false;
+    inductive = [];
     expect = invariant(State::erasure_requires_all_targets);
 }
 
 model bug_pii_retained_after_erasure {
     ..fixed;
     const PURGE_PII_ON_COMPLETION = false;
+    inductive = [];
     expect = invariant(State::zero_pii_retained_after_completion);
+}
+
+model bug_retry_wipes_post_erasure_consent {
+    ..fixed;
+    const PRESERVE_POST_ERASURE_CONSENT = false;
+    inductive = [];
+    expect = invariant(State::post_erasure_consent_preserved);
+}
+
+model bug_concurrent_active_erasure {
+    ..fixed;
+    const REJECT_CONCURRENT_ERASURE = false;
+    inductive = [];
+    expect = invariant(State::at_most_one_active_erasure);
 }
 
 model bug_export_leaks_secret {
     ..fixed;
     const STRIP_EXPORT_SECRETS = false;
+    inductive = [];
     expect = invariant(State::export_is_secret_free);
 }
 
 model bug_retry_regresses_erasure {
     ..fixed;
     const IDEMPOTENT_RETRY = false;
-    expect = invariant(State::retries_are_idempotent);
+    invariants = [State::secondary_indexes_conserved];
+    inductive = [];
+    expect = invariant(State::secondary_indexes_conserved);
 }
 
 test drive_gdpr_dsar {

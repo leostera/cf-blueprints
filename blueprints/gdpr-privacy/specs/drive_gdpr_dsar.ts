@@ -3,7 +3,8 @@
  * Closed-loop Spock `mode = drive` driver for `specs/gdpr_dsar.spock`.
  *
  * Drives the real `createGdprEngine` implementation backed by an in-memory
- * KeystoneDB table (`createMemoryKeystone`) over line-delimited JSON stdio.
+ * KeystoneDB table (`createMemoryKeystone`) over line-delimited JSON stdio,
+ * reading ALL structural counts directly from storage (no ghost-flag shortcuts).
  */
 
 import { createInterface } from "node:readline";
@@ -28,18 +29,22 @@ type SpecTargetStatus = "TargetPending" | "TargetErased";
 
 interface SpecState {
   readonly consent_version: number;
+  readonly high_water_version: number;
   readonly consent_rows: number;
+  readonly consent_log_rows: number;
   readonly erasure_status: SpecErasureStatus;
   readonly target_auth: SpecTargetStatus;
   readonly target_waitlist: SpecTargetStatus;
-  readonly receipt_issued: boolean;
-  readonly receipt_has_pii: boolean;
-  readonly export_performed: boolean;
-  readonly consent_downgraded: boolean;
-  readonly premature_completion: boolean;
-  readonly export_leaked_secret: boolean;
-  readonly retry_regressed: boolean;
-  readonly index_consistent: boolean;
+  readonly reconsented_after_erasure: boolean;
+  readonly receipt_count: number;
+  readonly receipt_pii_fields: number;
+  readonly active_erasures: number;
+  readonly exports_completed: number;
+  readonly secret_fields_emitted: number;
+  readonly idx_pending: number;
+  readonly idx_in_progress: number;
+  readonly idx_completed: number;
+  readonly total_requests: number;
 }
 
 interface Harness {
@@ -47,11 +52,10 @@ interface Harness {
   engine: GdprServiceApi;
   nowMs: number;
   exportSeq: number;
-  exportPerformed: boolean;
-  consentDowngraded: boolean;
-  prematureCompletion: boolean;
-  exportLeakedSecret: boolean;
-  retryRegressed: boolean;
+  concurrentSeq: number;
+  highWaterVersion: number;
+  reconsentedAfterErasure: boolean;
+  secretFieldsEmitted: number;
 }
 
 function createHarness(): Harness {
@@ -62,19 +66,18 @@ function createHarness(): Harness {
     engine,
     nowMs: BASE_TIME_MS,
     exportSeq: 0,
-    exportPerformed: false,
-    consentDowngraded: false,
-    prematureCompletion: false,
-    exportLeakedSecret: false,
-    retryRegressed: false,
+    concurrentSeq: 0,
+    highWaterVersion: 0,
+    reconsentedAfterErasure: false,
+    secretFieldsEmitted: 0,
   };
 }
 
 let h = createHarness();
 const subjectHash = await hashSubjectId(SUBJECT_ID);
 
-function receiptContainsPii(receipt: unknown): boolean {
-  if (!isPlainRecord(receipt)) return false;
+function countReceiptPiiFields(receipt: unknown): number {
+  if (!isPlainRecord(receipt)) return 0;
   const forbiddenPiiKeys = new Set([
     "email",
     "name",
@@ -85,28 +88,46 @@ function receiptContainsPii(receipt: unknown): boolean {
     "ipAddress",
     "username",
   ]);
+  let count = 0;
   for (const [k, v] of Object.entries(receipt)) {
-    if (forbiddenPiiKeys.has(k)) return true;
-    if (typeof v === "string" && v.includes("alice@example.com")) return true;
+    if (forbiddenPiiKeys.has(k)) count += 1;
+    else if (typeof v === "string" && v.includes("alice@example.com")) count += 1;
   }
-  return false;
+  return count;
 }
 
 async function snapshot(): Promise<SpecState> {
-  const [consentsRes, consentLogCount, detail, stats, pendingList, inProgressList, completedList] =
-    await Promise.all([
-      h.engine.getConsents({ subjectId: SUBJECT_ID }),
-      h.table.count(["consent_log", subjectHash]),
-      h.engine.getRequest({ requestId: ERASURE_REQUEST_ID }),
-      h.engine.getStats(),
-      h.engine.listRequests({ status: "pending", limit: 100 }),
-      h.engine.listRequests({ status: "in_progress", limit: 100 }),
-      h.engine.listRequests({ status: "completed", limit: 100 }),
-    ]);
+  const [
+    consentsRes,
+    consentLogCount,
+    detail,
+    stats,
+    pendingList,
+    inProgressList,
+    completedList,
+    allRequests,
+  ] = await Promise.all([
+    h.engine.getConsents({ subjectId: SUBJECT_ID }),
+    h.table.count(["consent_log", subjectHash]),
+    h.engine.getRequest({ requestId: ERASURE_REQUEST_ID }),
+    h.engine.getStats(),
+    h.engine.listRequests({ status: "pending", limit: 200 }),
+    h.engine.listRequests({ status: "in_progress", limit: 200 }),
+    h.engine.listRequests({ status: "completed", limit: 200 }),
+    h.engine.listRequests({ limit: 200 }),
+  ]);
 
   const marketing = consentsRes.consents.find((c) => c.purpose === PURPOSE);
   const consentVersion = marketing?.policyVersion ?? 0;
-  const consentRows = consentsRes.consents.length > 0 ? 1 : 0;
+  const consentRows = consentsRes.consents.length;
+  const consentLogRows = consentLogCount.count;
+
+  // Verify stored eventCount agrees with actual immutable consent_log count.
+  if (marketing !== undefined && marketing.eventCount !== consentLogRows) {
+    throw new Error(
+      `Consent eventCount (${marketing.eventCount}) disagreed with consent_log rows (${consentLogRows})`,
+    );
+  }
 
   let erasureStatus: SpecErasureStatus = "Absent";
   if (detail !== null) {
@@ -122,54 +143,63 @@ async function snapshot(): Promise<SpecState> {
   const targetWaitlist: SpecTargetStatus =
     waitlistTarget?.status === "erased" ? "TargetErased" : "TargetPending";
 
-  const receiptIssued = detail?.receipt !== null && detail?.receipt !== undefined;
-  const receiptHasPii =
-    (detail?.receipt !== null && detail?.receipt !== undefined
-      ? receiptContainsPii(detail.receipt)
-      : false) ||
-    (erasureStatus === "Completed" && consentLogCount.count > 0);
+  const receiptCount = stats.totalReceipts;
+  const receiptPiiFields =
+    detail?.receipt !== null && detail?.receipt !== undefined
+      ? countReceiptPiiFields(detail.receipt)
+      : 0;
 
-  // Verify secondary status indexes are mutually disjoint and agree with stats.
+  if (detail?.receipt !== null && detail?.receipt !== undefined) {
+    const verified = await h.engine.verifyReceipt({ receiptId: detail.receipt.receiptId });
+    if (!verified.valid) {
+      throw new Error(`Receipt verification failed: ${JSON.stringify(verified)}`);
+    }
+  }
+
+  // Verify secondary status indexes are mutually disjoint.
   const pendingIds = new Set(pendingList.map((r) => r.requestId));
   const inProgressIds = new Set(inProgressList.map((r) => r.requestId));
   const completedIds = new Set(completedList.map((r) => r.requestId));
-  let disjoint = true;
   for (const id of pendingIds) {
-    if (inProgressIds.has(id) || completedIds.has(id)) disjoint = false;
+    if (inProgressIds.has(id) || completedIds.has(id)) {
+      throw new Error(`Non-disjoint secondary status index for request ${id}`);
+    }
   }
   for (const id of inProgressIds) {
-    if (completedIds.has(id)) disjoint = false;
+    if (completedIds.has(id)) {
+      throw new Error(`Non-disjoint secondary status index for request ${id}`);
+    }
   }
 
-  let receiptValid = true;
-  if (detail?.receipt !== null && detail?.receipt !== undefined) {
-    const verified = await h.engine.verifyReceipt({ receiptId: detail.receipt.receiptId });
-    receiptValid = verified.valid;
+  let activeErasures = 0;
+  let exportsCompleted = 0;
+  for (const req of allRequests) {
+    if (req.kind === "erasure" && req.status !== "completed" && req.subjectHash === subjectHash) {
+      activeErasures += 1;
+    }
+    if (req.kind === "export" && req.status === "completed") {
+      exportsCompleted += 1;
+    }
   }
-
-  const indexConsistent =
-    disjoint &&
-    receiptValid &&
-    stats.pendingRequests === pendingList.length &&
-    stats.inProgressRequests === inProgressList.length &&
-    stats.completedRequests === completedList.length &&
-    stats.totalRequests ===
-      stats.pendingRequests + stats.inProgressRequests + stats.completedRequests;
 
   return {
     consent_version: consentVersion,
+    high_water_version: h.highWaterVersion,
     consent_rows: consentRows,
+    consent_log_rows: consentLogRows,
     erasure_status: erasureStatus,
     target_auth: targetAuth,
     target_waitlist: targetWaitlist,
-    receipt_issued: receiptIssued,
-    receipt_has_pii: receiptHasPii,
-    export_performed: h.exportPerformed,
-    consent_downgraded: h.consentDowngraded,
-    premature_completion: h.prematureCompletion,
-    export_leaked_secret: h.exportLeakedSecret,
-    retry_regressed: h.retryRegressed,
-    index_consistent: indexConsistent,
+    reconsented_after_erasure: h.reconsentedAfterErasure,
+    receipt_count: receiptCount,
+    receipt_pii_fields: receiptPiiFields,
+    active_erasures: activeErasures,
+    exports_completed: exportsCompleted,
+    secret_fields_emitted: h.secretFieldsEmitted,
+    idx_pending: stats.pendingRequests,
+    idx_in_progress: stats.inProgressRequests,
+    idx_completed: stats.completedRequests,
+    total_requests: stats.totalRequests,
   };
 }
 
@@ -184,8 +214,11 @@ async function runRecordConsent(version: number): Promise<SpecState> {
       granted: version % 2 === 1,
       nowMs: h.nowMs,
     });
-    if (version < before.consent_version) {
-      h.consentDowngraded = true;
+    if (version > h.highWaterVersion) {
+      h.highWaterVersion = version;
+    }
+    if (before.erasure_status === "Completed") {
+      h.reconsentedAfterErasure = true;
     }
   } catch (error) {
     if (!(error instanceof RangeError) || version >= before.consent_version) {
@@ -198,35 +231,56 @@ async function runRecordConsent(version: number): Promise<SpecState> {
 async function runExportData(): Promise<SpecState> {
   h.nowMs += 10;
   h.exportSeq += 1;
+  // Build adversarial payload including own `__proto__`, mixed-case/hyphenated secret keys,
+  // passphrase/bearer/jwt, and allowedFields attempting to smuggle secrets.
+  const adversarialAccount: Record<string, unknown> = {
+    email: "alice@example.com",
+    passwordHash: "scrypt$secret",
+    apiKey: "sk_live_12345",
+    "api-key": "sk_dash",
+    "X-Api-Key": "sk_header",
+    "set-cookie": "sid=evil",
+    authToken: "tok_auth",
+    refresh_token: "rt_123",
+    sessionHash: "deadbeef",
+    encryptedPayload: "aes256gcm:...",
+    private_key: "-----BEGIN PRIVATE KEY-----",
+    passphrase: "correct horse battery staple",
+    bearer: "Bearer abc",
+    jwt: "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiIxIn0.sig",
+    signingSecret: "whsec_123",
+    constructor: { polluted: true },
+    nested: [
+      {
+        displayName: "Alice",
+        clientSecret: "cs_999",
+        credentialId: "cred_1",
+      },
+    ],
+  };
+  Object.defineProperty(adversarialAccount, "__proto__", {
+    value: { polluted: true },
+    enumerable: true,
+    configurable: true,
+    writable: true,
+  });
+
   const exported = await h.engine.buildPortableExport({
     subjectId: SUBJECT_ID,
     requestId: `dsar_export_spec_${h.exportSeq}`,
     nowMs: h.nowMs,
+    allowedFields: {
+      account: ["email", "nested", "apiKey", "passphrase", "jwt", "bearer", "__proto__", "constructor"],
+    },
     sources: {
-      account: {
-        email: "alice@example.com",
-        passwordHash: "scrypt$secret",
-        apiKey: "sk_live_12345",
-        nested: {
-          accessToken: "tok_secret",
-          clientSecret: "cs_999",
-          authCookie: "sid=xyz",
-          authorization: "Bearer abc",
-          encryptedPayload: "aes256gcm:...",
-          credentialId: "cred_1",
-          displayName: "Alice",
-        },
-      },
+      account: adversarialAccount,
       waitlist: {
         status: "admitted",
         sessionToken: "sess_abc",
       },
     },
   });
-  h.exportPerformed = true;
-  if (findForbiddenExportKeys(exported).length > 0) {
-    h.exportLeakedSecret = true;
-  }
+  h.secretFieldsEmitted += findForbiddenExportKeys(exported).length;
   return snapshot();
 }
 
@@ -247,34 +301,41 @@ async function handleAction(rawAction: string): Promise<SpecState> {
       return runExportData();
     case "start_erasure": {
       h.nowMs += 10;
-      const before = await snapshot();
       await h.engine.startErasure({
         subjectId: SUBJECT_ID,
         targets: TARGETS,
         requestId: ERASURE_REQUEST_ID,
         nowMs: h.nowMs,
       });
-      const after = await snapshot();
-      if (before.erasure_status === "Completed" && after.erasure_status !== "Completed") {
-        h.retryRegressed = true;
+      return snapshot();
+    }
+    case "start_concurrent_erasure": {
+      h.nowMs += 10;
+      h.concurrentSeq += 1;
+      try {
+        await h.engine.startErasure({
+          subjectId: SUBJECT_ID,
+          targets: ["auth"],
+          requestId: `dsar_erasure_concurrent_${h.concurrentSeq}`,
+          nowMs: h.nowMs,
+        });
+      } catch (error) {
+        if (!(error instanceof RangeError)) {
+          throw error;
+        }
       }
-      return after;
+      return snapshot();
     }
     case "erase_target_auth":
     case "erase_target_waitlist": {
       h.nowMs += 10;
       const target = stripQualifier(rawAction) === "erase_target_auth" ? "auth" : "waitlist";
-      const before = await snapshot();
       await h.engine.recordTargetErased({
         requestId: ERASURE_REQUEST_ID,
         target,
         nowMs: h.nowMs,
       });
-      const after = await snapshot();
-      if (before.erasure_status === "Completed" && after.erasure_status !== "Completed") {
-        h.retryRegressed = true;
-      }
-      return after;
+      return snapshot();
     }
     case "complete_erasure": {
       h.nowMs += 10;
@@ -282,12 +343,13 @@ async function handleAction(rawAction: string): Promise<SpecState> {
       const allErased =
         before.target_auth === "TargetErased" && before.target_waitlist === "TargetErased";
       try {
-        await h.engine.completeErasure({
+        const res = await h.engine.completeErasure({
           requestId: ERASURE_REQUEST_ID,
           nowMs: h.nowMs,
         });
-        if (!allErased) {
-          h.prematureCompletion = true;
+        if (!res.alreadyCompleted) {
+          h.highWaterVersion = 0;
+          h.reconsentedAfterErasure = false;
         }
       } catch (error) {
         if (!(error instanceof RangeError) || allErased) {

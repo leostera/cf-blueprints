@@ -3,23 +3,25 @@
 //    PRIVACY_NOTICE_ENABLED === "true"; otherwise it returns 404.
 // 2. Pure RPC-only mode: when Access config is unconfigured, every operator request
 //    (/admin/api/*, /mcp) is refused (404) and operator access is never granted.
-// 3. Malformed Access config or unavailable JWKS fails closed (503).
+// 3. Partial or malformed Access config or unavailable JWKS fails closed (503).
 // 4. Cryptographic JWT requirement: missing, invalid, expired, or wrong-aud JWTs
 //    are refused (401) even when a spoofed email header is supplied.
-// 5. Cross-site write protection: cross-site POST/DELETE writes are refused (403)
+// 5. Verified email & allowlist requirement: a JWT lacking a valid email claim or
+//    carrying a disallowed email is refused (403).
+// 6. Cross-site write protection: cross-site POST/DELETE writes are refused (403)
 //    even with a valid Access JWT.
-// 6. Verified grant only: operator access is granted if and only if Access config is
-//    valid, JWKS is available, the JWT is cryptographically verified (allowed email,
-//    unexpired), and the request is not a cross-site write.
+// 7. Exact HTTP status mapping & unbounded request-accounting conservation.
 
 const FAIL_CLOSED_UNCONFIGURED: Bool;
 const REQUIRE_VERIFIED_JWT: Bool;
+const REQUIRE_EMAIL_CLAIM: Bool;
 const BLOCK_CROSS_SITE_WRITES: Bool;
 const GATE_PRIVACY_NOTICE: Bool;
+const MAX_EVALS: Int;
 
 type RouteKind = | OperatorRoute | PrivacyRoute
-type AccessConfigState = | Unconfigured | Malformed | Valid | KeysDown
-type JwtState = | Missing | InvalidOrExpired | ValidAllowed | ValidDisallowed
+type AccessConfigState = | Unconfigured | PartialConfig | Malformed | Valid | KeysDown
+type JwtState = | Missing | InvalidOrExpired | MissingEmail | ValidAllowed | ValidDisallowed
 type RequestKind = | SafeRead | SameOriginWrite | CrossSiteWrite
 type HttpDecision =
     | Pending
@@ -38,6 +40,11 @@ struct State {
     spoofed_email_header: Bool,
     req_kind: RequestKind,
     decision: HttpDecision,
+    // Unbounded request-accounting counters (symbolic MAX_EVALS in proof_fixed).
+    total_evaluated: Int,
+    total_granted: Int,
+    total_denied: Int,
+    total_privacy_served: Int,
 }
 
 impl State {
@@ -50,6 +57,10 @@ impl State {
             spoofed_email_header: false,
             req_kind: SafeRead,
             decision: Pending,
+            total_evaluated: 0,
+            total_granted: 0,
+            total_denied: 0,
+            total_privacy_served: 0,
         }
     }
 
@@ -87,6 +98,7 @@ impl State {
     }
 
     action evaluate_http(self) -> State {
+        require self.total_evaluated < MAX_EVALS;
         let next_decision = match self.route {
             PrivacyRoute => {
                 if self.privacy_enabled || !GATE_PRIVACY_NOTICE {
@@ -97,6 +109,7 @@ impl State {
             }
             OperatorRoute => match self.config {
                 Unconfigured => if FAIL_CLOSED_UNCONFIGURED { Denied404 } else { Granted },
+                PartialConfig => Denied503,
                 Malformed => Denied503,
                 KeysDown => match self.jwt {
                     Missing => Denied401,
@@ -106,12 +119,14 @@ impl State {
                     let auth_ok = match self.jwt {
                         ValidAllowed => true,
                         ValidDisallowed => false,
+                        MissingEmail => !REQUIRE_EMAIL_CLAIM,
                         Missing => !REQUIRE_VERIFIED_JWT && self.spoofed_email_header,
                         InvalidOrExpired => !REQUIRE_VERIFIED_JWT && self.spoofed_email_header,
                     };
                     if !auth_ok {
                         match self.jwt {
                             ValidDisallowed => Denied403,
+                            MissingEmail => Denied403,
                             _ => Denied401,
                         }
                     } else if self.req_kind == CrossSiteWrite && BLOCK_CROSS_SITE_WRITES {
@@ -122,9 +137,16 @@ impl State {
                 }
             },
         };
+        let add_granted = if next_decision == Granted { 1 } else { 0 };
+        let add_privacy = if next_decision == PrivacyServed { 1 } else { 0 };
+        let add_denied = if next_decision == Granted || next_decision == PrivacyServed { 0 } else { 1 };
         Self {
             ..self,
             decision: next_decision,
+            total_evaluated: self.total_evaluated + 1,
+            total_granted: self.total_granted + add_granted,
+            total_denied: self.total_denied + add_denied,
+            total_privacy_served: self.total_privacy_served + add_privacy,
         }
     }
 
@@ -137,6 +159,7 @@ impl State {
             self.set_privacy_flag(false),
             self.set_privacy_flag(true),
             self.set_config(Unconfigured),
+            self.set_config(PartialConfig),
             self.set_config(Malformed),
             self.set_config(Valid),
             self.set_config(KeysDown),
@@ -144,6 +167,7 @@ impl State {
             self.set_request(OperatorRoute, Missing, false, SafeRead),
             self.set_request(OperatorRoute, Missing, true, SafeRead),
             self.set_request(OperatorRoute, InvalidOrExpired, true, SameOriginWrite),
+            self.set_request(OperatorRoute, MissingEmail, true, SafeRead),
             self.set_request(OperatorRoute, ValidDisallowed, true, SafeRead),
             self.set_request(OperatorRoute, ValidAllowed, false, SafeRead),
             self.set_request(OperatorRoute, ValidAllowed, false, SameOriginWrite),
@@ -154,39 +178,101 @@ impl State {
     }
 
     fn granted_implies_valid_access_and_jwt(self) -> Bool {
-        if self.decision == Granted {
+        self.decision == Granted ==> (
             self.route == OperatorRoute
                 && self.config == Valid
                 && self.jwt == ValidAllowed
                 && self.req_kind != CrossSiteWrite
-        } else {
-            true
-        }
+        )
     }
 
     fn privacy_served_only_when_enabled(self) -> Bool {
-        if self.decision == PrivacyServed {
-            self.route == PrivacyRoute && self.privacy_enabled
-        } else {
-            true
-        }
+        self.decision == PrivacyServed ==> (self.route == PrivacyRoute && self.privacy_enabled)
+    }
+
+    fn denied_codes_match_failure_reason(self) -> Bool {
+        (self.decision == Denied404 ==> (
+            (self.route == PrivacyRoute && !self.privacy_enabled)
+                || (self.route == OperatorRoute && self.config == Unconfigured)
+        ))
+        && (self.decision == Denied503 ==> (
+            self.route == OperatorRoute
+                && (self.config == PartialConfig
+                    || self.config == Malformed
+                    || (self.config == KeysDown && self.jwt != Missing))
+        ))
+        && (self.decision == Denied401 ==> (
+            self.route == OperatorRoute
+                && ((self.config == KeysDown && self.jwt == Missing)
+                    || (self.config == Valid && (self.jwt == Missing || self.jwt == InvalidOrExpired)))
+        ))
+        && (self.decision == Denied403 ==> (
+            self.route == OperatorRoute
+                && self.config == Valid
+                && (self.jwt == ValidDisallowed
+                    || self.jwt == MissingEmail
+                    || (self.jwt == ValidAllowed && self.req_kind == CrossSiteWrite))
+        ))
+    }
+
+    fn evaluation_counters_conserved(self) -> Bool {
+        self.total_evaluated >= 0
+            && self.total_granted >= 0
+            && self.total_denied >= 0
+            && self.total_privacy_served >= 0
+            && self.total_evaluated == self.total_granted + self.total_denied + self.total_privacy_served
+    }
+
+    fn positive_bounds() -> Bool {
+        MAX_EVALS >= 1
     }
 }
 
 model fixed {
     const FAIL_CLOSED_UNCONFIGURED = true;
     const REQUIRE_VERIFIED_JWT = true;
+    const REQUIRE_EMAIL_CLAIM = true;
     const BLOCK_CROSS_SITE_WRITES = true;
     const GATE_PRIVACY_NOTICE = true;
+    const MAX_EVALS = 3;
     init = State::init;
     next = State::next;
     invariants = [
         State::granted_implies_valid_access_and_jwt,
         State::privacy_served_only_when_enabled,
+        State::denied_codes_match_failure_reason,
+        State::evaluation_counters_conserved,
     ];
     inductive = [
         State::granted_implies_valid_access_and_jwt,
         State::privacy_served_only_when_enabled,
+        State::denied_codes_match_failure_reason,
+        State::evaluation_counters_conserved,
+    ];
+    deadlock = false;
+}
+
+// Unbounded inductive proof model: MAX_EVALS is a symbolic positive Int.
+model proof_fixed {
+    const FAIL_CLOSED_UNCONFIGURED = true;
+    const REQUIRE_VERIFIED_JWT = true;
+    const REQUIRE_EMAIL_CLAIM = true;
+    const BLOCK_CROSS_SITE_WRITES = true;
+    const GATE_PRIVACY_NOTICE = true;
+    assumptions = [State::positive_bounds];
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::granted_implies_valid_access_and_jwt,
+        State::privacy_served_only_when_enabled,
+        State::denied_codes_match_failure_reason,
+        State::evaluation_counters_conserved,
+    ];
+    inductive = [
+        State::granted_implies_valid_access_and_jwt,
+        State::privacy_served_only_when_enabled,
+        State::denied_codes_match_failure_reason,
+        State::evaluation_counters_conserved,
     ];
     deadlock = false;
 }
@@ -194,24 +280,35 @@ model fixed {
 model bug_open_without_access_config {
     ..fixed;
     const FAIL_CLOSED_UNCONFIGURED = false;
+    inductive = [];
     expect = invariant(State::granted_implies_valid_access_and_jwt);
 }
 
 model bug_trusts_spoofed_email_header {
     ..fixed;
     const REQUIRE_VERIFIED_JWT = false;
+    inductive = [];
+    expect = invariant(State::granted_implies_valid_access_and_jwt);
+}
+
+model bug_grants_without_email_claim {
+    ..fixed;
+    const REQUIRE_EMAIL_CLAIM = false;
+    inductive = [];
     expect = invariant(State::granted_implies_valid_access_and_jwt);
 }
 
 model bug_allows_cross_site_write {
     ..fixed;
     const BLOCK_CROSS_SITE_WRITES = false;
+    inductive = [];
     expect = invariant(State::granted_implies_valid_access_and_jwt);
 }
 
 model bug_serves_privacy_when_disabled {
     ..fixed;
     const GATE_PRIVACY_NOTICE = false;
+    inductive = [];
     expect = invariant(State::privacy_served_only_when_enabled);
 }
 

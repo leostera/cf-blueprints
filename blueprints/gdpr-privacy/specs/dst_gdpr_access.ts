@@ -4,6 +4,8 @@
  * Drives the real `handleGdprHttpRequest` + `checkOperatorAccess` implementation with:
  * - Deterministic virtual clock (`ctx.now`, `ctx.advance`) testing real JWT expiry
  * - Injected JWKS outages (`KeysDown`) failing closed with 503
+ * - Partial Access config (teamDomain-only / aud-only) failing closed with 503
+ * - Valid RS256 JWTs missing email claims failing closed with 403
  * - All combinations of privacy flag, Access config, JWT state, spoofed headers, and CSRF writes.
  */
 
@@ -22,10 +24,11 @@ const LOCAL_MCP_URL = ["http:", "", "127.0.0.1", "mcp"].join("/");
 const LOCAL_PRIVACY_URL = ["http:", "", "127.0.0.1", "privacy"].join("/");
 const EVIL_ORIGIN = ["https:", "", "evil.example"].join("/");
 const SPOOFED_HEADER = ["Cf", "Access", "Authenticated", "User", "Email"].join("-");
+const MAX_EVALS = 3;
 
 type RouteKind = "OperatorRoute" | "PrivacyRoute";
-type AccessConfigState = "Unconfigured" | "Malformed" | "Valid" | "KeysDown";
-type JwtState = "Missing" | "InvalidOrExpired" | "ValidAllowed" | "ValidDisallowed";
+type AccessConfigState = "Unconfigured" | "PartialConfig" | "Malformed" | "Valid" | "KeysDown";
+type JwtState = "Missing" | "InvalidOrExpired" | "MissingEmail" | "ValidAllowed" | "ValidDisallowed";
 type RequestKind = "SafeRead" | "SameOriginWrite" | "CrossSiteWrite";
 type HttpDecision =
   | "Pending"
@@ -44,6 +47,10 @@ interface SpecState {
   readonly spoofed_email_header: boolean;
   readonly req_kind: RequestKind;
   readonly decision: HttpDecision;
+  readonly total_evaluated: number;
+  readonly total_granted: number;
+  readonly total_denied: number;
+  readonly total_privacy_served: number;
 }
 
 export interface DstContext {
@@ -73,8 +80,12 @@ const keysDownVerifier: JwtVerifier = async () => ({
   reason: "keys_unavailable",
 });
 
-async function signJwt(email: string, iatSec: number, expSec: number): Promise<string> {
-  return new SignJWT({ email })
+async function signJwt(
+  claims: Readonly<Record<string, unknown>>,
+  iatSec: number,
+  expSec: number,
+): Promise<string> {
+  return new SignJWT({ ...claims })
     .setProtectedHeader({ alg: "RS256", kid: "gdpr-dst-key-1" })
     .setIssuer(ISSUER)
     .setAudience(AUD)
@@ -93,6 +104,7 @@ const REQUEST_PRESETS: ReadonlyArray<{
   { route: "OperatorRoute", jwt: "Missing", spoofed: false, kind: "SafeRead" },
   { route: "OperatorRoute", jwt: "Missing", spoofed: true, kind: "SafeRead" },
   { route: "OperatorRoute", jwt: "InvalidOrExpired", spoofed: true, kind: "SameOriginWrite" },
+  { route: "OperatorRoute", jwt: "MissingEmail", spoofed: true, kind: "SafeRead" },
   { route: "OperatorRoute", jwt: "ValidDisallowed", spoofed: true, kind: "SafeRead" },
   { route: "OperatorRoute", jwt: "ValidAllowed", spoofed: false, kind: "SafeRead" },
   { route: "OperatorRoute", jwt: "ValidAllowed", spoofed: false, kind: "SameOriginWrite" },
@@ -101,15 +113,21 @@ const REQUEST_PRESETS: ReadonlyArray<{
 
 const CONFIG_PRESETS: readonly AccessConfigState[] = [
   "Unconfigured",
+  "PartialConfig",
   "Malformed",
   "Valid",
   "KeysDown",
 ];
 
-function buildEnv(s: SpecState): GdprHttpEnv {
+function buildEnv(s: SpecState, partialVariant: number): GdprHttpEnv {
   const privacyFlag = s.privacy_enabled ? "true" : "false";
   if (s.config === "Unconfigured") {
     return { PRIVACY_NOTICE_ENABLED: privacyFlag };
+  }
+  if (s.config === "PartialConfig") {
+    return partialVariant % 2 === 0
+      ? { PRIVACY_NOTICE_ENABLED: privacyFlag, ACCESS_TEAM_DOMAIN: TEAM_DOMAIN }
+      : { PRIVACY_NOTICE_ENABLED: privacyFlag, ACCESS_AUD: AUD };
   }
   if (s.config === "Malformed") {
     return {
@@ -139,19 +157,24 @@ export async function run(ctx: DstContext): Promise<void> {
     spoofed_email_header: false,
     req_kind: "SafeRead",
     decision: "Pending",
+    total_evaluated: 0,
+    total_granted: 0,
+    total_denied: 0,
+    total_privacy_served: 0,
   };
   ctx.init(state);
 
-  const actions = [
-    "set_privacy_flag",
-    "set_config",
-    "set_request",
-    "evaluate_http",
-    "stutter",
-  ] as const;
-
   for (let stepIdx = 0; stepIdx < ctx.steps; stepIdx += 1) {
     ctx.advance(1_000 + ctx.int(5_000));
+    const actions: Array<"set_privacy_flag" | "set_config" | "set_request" | "evaluate_http" | "stutter"> = [
+      "set_privacy_flag",
+      "set_config",
+      "set_request",
+      "stutter",
+    ];
+    if (state.total_evaluated < MAX_EVALS) {
+      actions.push("evaluate_http");
+    }
     const action = actions[ctx.int(actions.length)];
     if (action === undefined) break;
 
@@ -186,13 +209,16 @@ export async function run(ctx: DstContext): Promise<void> {
       const headers = new Headers();
       if (state.jwt === "ValidAllowed") {
         // semguard: -typescript/no-await-in-loop -- deterministic DST step loop signs JWT at virtual clock time
-        headers.set("cf-access-jwt-assertion", await signJwt(ALLOWED_EMAIL, nowSec - 30, nowSec + 600));
+        headers.set("cf-access-jwt-assertion", await signJwt({ email: ALLOWED_EMAIL }, nowSec - 30, nowSec + 600));
       } else if (state.jwt === "ValidDisallowed") {
         // semguard: -typescript/no-await-in-loop -- deterministic DST step loop signs JWT at virtual clock time
-        headers.set("cf-access-jwt-assertion", await signJwt(DISALLOWED_EMAIL, nowSec - 30, nowSec + 600));
+        headers.set("cf-access-jwt-assertion", await signJwt({ email: DISALLOWED_EMAIL }, nowSec - 30, nowSec + 600));
+      } else if (state.jwt === "MissingEmail") {
+        // semguard: -typescript/no-await-in-loop -- deterministic DST step loop signs JWT without email claim
+        headers.set("cf-access-jwt-assertion", await signJwt({ sub: "no-email" }, nowSec - 30, nowSec + 600));
       } else if (state.jwt === "InvalidOrExpired") {
         // semguard: -typescript/no-await-in-loop -- deterministic DST step loop signs expired JWT relative to virtual clock
-        headers.set("cf-access-jwt-assertion", await signJwt(ALLOWED_EMAIL, nowSec - 3600, nowSec - 60));
+        headers.set("cf-access-jwt-assertion", await signJwt({ email: ALLOWED_EMAIL }, nowSec - 3600, nowSec - 60));
       }
       if (state.spoofed_email_header) {
         headers.set(SPOOFED_HEADER, ALLOWED_EMAIL);
@@ -219,7 +245,7 @@ export async function run(ctx: DstContext): Promise<void> {
       // semguard: -typescript/no-await-in-loop -- deterministic DST step loop evaluates HTTP request sequentially
       const response = await handleGdprHttpRequest(
         request,
-        buildEnv(state),
+        buildEnv(state, stepIdx),
         engine,
         nowDate,
         verifier,
@@ -239,7 +265,17 @@ export async function run(ctx: DstContext): Promise<void> {
       } else {
         throw new Error(`Unexpected HTTP status ${response.status}`);
       }
-      state = { ...state, decision };
+      state = {
+        ...state,
+        decision,
+        total_evaluated: state.total_evaluated + 1,
+        total_granted: state.total_granted + (decision === "Granted" ? 1 : 0),
+        total_privacy_served:
+          state.total_privacy_served + (decision === "PrivacyServed" ? 1 : 0),
+        total_denied:
+          state.total_denied +
+          (decision === "Granted" || decision === "PrivacyServed" ? 0 : 1),
+      };
       ctx.step("evaluate_http", state);
     } else {
       ctx.step("stutter", state);

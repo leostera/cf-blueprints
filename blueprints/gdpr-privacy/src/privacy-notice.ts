@@ -56,8 +56,17 @@ export function parsePrivacyNoticeConfigFromEnv(
   };
 }
 
+const ASCII_CONTROL_CHECK = /[\u0000-\u001F\u007F]/;
+const ASCII_CONTROL_GLOBAL = /[\u0000-\u001F\u007F]/g;
+const STRICT_MAILTO_EMAIL_PATTERN = /^[a-z0-9._+-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+$/i;
+
+function sanitizeText(raw: string): string {
+  return raw.replace(ASCII_CONTROL_GLOBAL, " ").trim();
+}
+
 function escapeHtml(raw: string): string {
   return raw
+    .replace(ASCII_CONTROL_GLOBAL, "")
     .replaceAll("&", "&amp;")
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;")
@@ -66,19 +75,37 @@ function escapeHtml(raw: string): string {
 }
 
 function sanitizeHref(raw: string, fallback = "/"): string {
+  // Reject any ASCII control characters before URL parsing (WHATWG URL strips \t, \r, \n).
+  if (ASCII_CONTROL_CHECK.test(raw)) {
+    return fallback;
+  }
   const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    return fallback;
+  }
   if (
     trimmed.startsWith("/") &&
     !trimmed.startsWith("//") &&
-    !trimmed.includes("\n") &&
-    !trimmed.includes("\r")
+    !trimmed.startsWith("/\\") &&
+    !trimmed.includes("\\") &&
+    !/\s/.test(trimmed)
   ) {
     return trimmed;
   }
   try {
     const parsed = new URL(trimmed);
-    if (parsed.protocol === "https:" || parsed.protocol === "mailto:") {
-      return trimmed;
+    if (parsed.protocol === "https:") {
+      if (parsed.username.length > 0 || parsed.password.length > 0) {
+        return fallback;
+      }
+      return parsed.href;
+    }
+    if (parsed.protocol === "mailto:") {
+      const address = trimmed.slice("mailto:".length);
+      if (STRICT_MAILTO_EMAIL_PATTERN.test(address)) {
+        return `mailto:${address.toLowerCase()}`;
+      }
+      return fallback;
     }
   } catch {
     // Reject malformed URLs
@@ -139,14 +166,19 @@ const DEFAULT_RETENTION_ITEMS: readonly PrivacyNoticeRetentionItem[] = [
 ];
 
 export function renderPrivacyNoticeHtml(config: PrivacyNoticeConfig = {}): string {
-  const serviceName = config.serviceName?.trim() || "Your Service";
-  const controllerName = config.controllerName?.trim() || serviceName;
-  const contactEmail = config.contactEmail?.trim() || "privacy@example.com";
-  const updatedDate = config.updatedDate?.trim() || DEFAULT_PRIVACY_UPDATED_DATE;
-  const domains =
-    config.domains !== undefined && config.domains.length > 0
-      ? config.domains
-      : ["example.com"];
+  const serviceName = sanitizeText(config.serviceName ?? "") || "Your Service";
+  const controllerName = sanitizeText(config.controllerName ?? "") || serviceName;
+  const rawContactEmail = config.contactEmail?.trim() ?? "";
+  const contactEmail =
+    !ASCII_CONTROL_CHECK.test(rawContactEmail) &&
+    STRICT_MAILTO_EMAIL_PATTERN.test(rawContactEmail)
+      ? rawContactEmail.toLowerCase()
+      : "privacy@example.com";
+  const updatedDate = sanitizeText(config.updatedDate ?? "") || DEFAULT_PRIVACY_UPDATED_DATE;
+  const sanitizedDomains = (config.domains ?? [])
+    .map((d) => sanitizeText(d))
+    .filter((d) => d.length > 0);
+  const domains = sanitizedDomains.length > 0 ? sanitizedDomains : ["example.com"];
   const homeUrl = sanitizeHref(config.homeUrl ?? "/", "/");
   const exportPath = sanitizeHref(config.exportPath ?? "/settings", "/settings");
   const erasurePath = sanitizeHref(config.erasurePath ?? "/settings", "/settings");
@@ -154,10 +186,11 @@ export function renderPrivacyNoticeHtml(config: PrivacyNoticeConfig = {}): strin
   const dataCategories = config.dataCategories ?? DEFAULT_DATA_CATEGORIES;
   const subProcessors = config.subProcessors ?? DEFAULT_SUB_PROCESSORS;
   const retentionItems = config.retentionItems ?? DEFAULT_RETENTION_ITEMS;
-  const footerTagline = config.footerTagline?.trim() || `${serviceName} · Privacy & GDPR Compliance`;
+  const footerTagline =
+    sanitizeText(config.footerTagline ?? "") || `${serviceName} · Privacy & GDPR Compliance`;
 
   const summary =
-    config.summary?.trim() ||
+    sanitizeText(config.summary ?? "") ||
     `We collect the minimum personal data needed to operate ${serviceName}. We do not sell personal data or run cross-site advertising trackers. Secrets, tokens, and credentials are stripped from data exports, and you can export your data (GDPR Art. 20) or permanently erase your account (GDPR Art. 17) at any time.`;
 
   const domainsHtml = domains.map((d) => `<code>${escapeHtml(d)}</code>`).join(" and ");
