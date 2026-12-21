@@ -1,0 +1,6 @@
+% Do not read the spoofable Cf-Access-Authenticated-User-Email header in src/.
+%
+% Identity must come from cryptographically verified Cf-Access-Jwt-Assertion JWT claims.
+ts:expr(_, _, string, Value, File, Line),
+matchesRegex(File, "(^|/)src/"),
+matchesRegex(Value, "^[Cc][Ff]-[Aa]ccess-[Aa]uthenticated-[Uu]ser-[Ee]mail$")

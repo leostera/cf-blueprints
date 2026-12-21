@@ -1,0 +1,251 @@
+// Formal specification of Admin Console fail-closed Access & read-only SQL guards:
+// 1. Fail-closed unconfigured HTTP: when ACCESS_TEAM_DOMAIN and ACCESS_AUD are absent,
+//    every HTTP request is refused with 404 (never boots open).
+// 2. Malformed Access config or JWKS outage fails closed with 503.
+// 3. Cryptographic RS256 JWT + ADMIN_ALLOWED_EMAILS allowlist enforcement: missing,
+//    expired, tampered, or non-allowlisted JWTs are refused even when a spoofed
+//    email header is sent by the caller.
+// 4. Cross-site write / CSRF protection: non-GET/HEAD cross-site requests are refused
+//    with 403 even with a valid Access JWT.
+// 5. Read-only SQL guard: only single SELECT statements without comments, semicolons,
+//    or write/DDL/PRAGMA/ATTACH keywords are accepted.
+
+const FAIL_CLOSED_UNCONFIGURED: Bool;
+const REQUIRE_VERIFIED_JWT: Bool;
+const ENFORCE_ALLOWLIST: Bool;
+const BLOCK_CROSS_SITE_WRITES: Bool;
+const BLOCK_SQL_MUTATIONS: Bool;
+
+type AccessConfigState = | Unconfigured | Malformed | Valid
+type JwtState = | Missing | InvalidOrExpired | KeysOutage | ValidAllowed | ValidDisallowed
+type RequestKind = | SafeRead | SameOriginWrite | CrossSiteWrite
+type HttpDecision = | Pending | Granted | Denied404 | Denied503 | Denied401 | Denied403
+type SqlKind = | SqlSafeSelect | SqlWriteOrDdl | SqlCommentOrMulti
+type SqlDecision = | SqlPending | SqlAccepted | SqlRejected
+
+struct State {
+    config: AccessConfigState,
+    jwt: JwtState,
+    spoofed_email_header: Bool,
+    req_kind: RequestKind,
+    decision: HttpDecision,
+    sql_kind: SqlKind,
+    sql_decision: SqlDecision,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            config: Unconfigured,
+            jwt: Missing,
+            spoofed_email_header: false,
+            req_kind: SafeRead,
+            decision: Pending,
+            sql_kind: SqlSafeSelect,
+            sql_decision: SqlPending,
+        }
+    }
+
+    action set_config(self, next_config: AccessConfigState) -> State {
+        Self {
+            ..self,
+            config: next_config,
+            decision: Pending,
+        }
+    }
+
+    action set_request(
+        self,
+        next_jwt: JwtState,
+        spoofed_header: Bool,
+        next_kind: RequestKind,
+    ) -> State {
+        Self {
+            ..self,
+            jwt: next_jwt,
+            spoofed_email_header: spoofed_header,
+            req_kind: next_kind,
+            decision: Pending,
+        }
+    }
+
+    action evaluate_access(self) -> State {
+        let next_decision = match self.config {
+            Unconfigured => if FAIL_CLOSED_UNCONFIGURED { Denied404 } else { Granted },
+            Malformed => Denied503,
+            Valid => {
+                match self.jwt {
+                    KeysOutage => Denied503,
+                    ValidAllowed => {
+                        if self.req_kind == CrossSiteWrite && BLOCK_CROSS_SITE_WRITES {
+                            Denied403
+                        } else {
+                            Granted
+                        }
+                    },
+                    ValidDisallowed => {
+                        if ENFORCE_ALLOWLIST {
+                            Denied403
+                        } else if self.req_kind == CrossSiteWrite && BLOCK_CROSS_SITE_WRITES {
+                            Denied403
+                        } else {
+                            Granted
+                        }
+                    },
+                    Missing => {
+                        if !REQUIRE_VERIFIED_JWT && self.spoofed_email_header {
+                            Granted
+                        } else {
+                            Denied401
+                        }
+                    },
+                    InvalidOrExpired => {
+                        if !REQUIRE_VERIFIED_JWT && self.spoofed_email_header {
+                            Granted
+                        } else {
+                            Denied401
+                        }
+                    },
+                }
+            }
+        };
+        Self {
+            ..self,
+            decision: next_decision,
+        }
+    }
+
+    action set_sql(self, next_sql: SqlKind) -> State {
+        Self {
+            ..self,
+            sql_kind: next_sql,
+            sql_decision: SqlPending,
+        }
+    }
+
+    action evaluate_sql(self) -> State {
+        let next_sql_decision = match self.sql_kind {
+            SqlSafeSelect => SqlAccepted,
+            SqlWriteOrDdl => if BLOCK_SQL_MUTATIONS { SqlRejected } else { SqlAccepted },
+            SqlCommentOrMulti => if BLOCK_SQL_MUTATIONS { SqlRejected } else { SqlAccepted },
+        };
+        Self {
+            ..self,
+            sql_decision: next_sql_decision,
+        }
+    }
+
+    action stutter(self) -> State {
+        self
+    }
+
+    action next(self) -> State {
+        any {
+            self.set_config(Unconfigured),
+            self.set_config(Malformed),
+            self.set_config(Valid),
+            self.set_request(Missing, false, SafeRead),
+            self.set_request(Missing, true, SafeRead),
+            self.set_request(InvalidOrExpired, true, SameOriginWrite),
+            self.set_request(KeysOutage, false, SafeRead),
+            self.set_request(ValidDisallowed, true, SafeRead),
+            self.set_request(ValidAllowed, false, SafeRead),
+            self.set_request(ValidAllowed, false, SameOriginWrite),
+            self.set_request(ValidAllowed, false, CrossSiteWrite),
+            self.evaluate_access(),
+            self.set_sql(SqlSafeSelect),
+            self.set_sql(SqlWriteOrDdl),
+            self.set_sql(SqlCommentOrMulti),
+            self.evaluate_sql(),
+            self.stutter(),
+        }
+    }
+
+    fn granted_implies_valid_access_and_jwt(self) -> Bool {
+        if self.decision == Granted {
+            self.config == Valid
+                && self.jwt == ValidAllowed
+                && self.req_kind != CrossSiteWrite
+        } else {
+            true
+        }
+    }
+
+    fn sql_accepted_implies_safe_select(self) -> Bool {
+        if self.sql_decision == SqlAccepted {
+            self.sql_kind == SqlSafeSelect
+        } else {
+            true
+        }
+    }
+}
+
+model fixed {
+    const FAIL_CLOSED_UNCONFIGURED = true;
+    const REQUIRE_VERIFIED_JWT = true;
+    const ENFORCE_ALLOWLIST = true;
+    const BLOCK_CROSS_SITE_WRITES = true;
+    const BLOCK_SQL_MUTATIONS = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::granted_implies_valid_access_and_jwt,
+        State::sql_accepted_implies_safe_select,
+    ];
+    inductive = [
+        State::granted_implies_valid_access_and_jwt,
+        State::sql_accepted_implies_safe_select,
+    ];
+    deadlock = false;
+}
+
+model bug_open_without_access_config {
+    ..fixed;
+    const FAIL_CLOSED_UNCONFIGURED = false;
+    expect = invariant(State::granted_implies_valid_access_and_jwt);
+}
+
+model bug_trusts_spoofed_email_header {
+    ..fixed;
+    const REQUIRE_VERIFIED_JWT = false;
+    expect = invariant(State::granted_implies_valid_access_and_jwt);
+}
+
+model bug_allows_non_allowlisted_email {
+    ..fixed;
+    const ENFORCE_ALLOWLIST = false;
+    expect = invariant(State::granted_implies_valid_access_and_jwt);
+}
+
+model bug_allows_cross_site_write {
+    ..fixed;
+    const BLOCK_CROSS_SITE_WRITES = false;
+    expect = invariant(State::granted_implies_valid_access_and_jwt);
+}
+
+model bug_allows_sql_mutation {
+    ..fixed;
+    const BLOCK_SQL_MUTATIONS = false;
+    expect = invariant(State::sql_accepted_implies_safe_select);
+}
+
+test drive_access {
+    model = fixed;
+    mode = drive;
+    runtime = bun;
+    entry = "specs/drive_access.ts";
+    strategy = random;
+    coverage = strict;
+    seeds = 30;
+    steps = 50;
+}
+
+test dst_access {
+    model = fixed;
+    mode = dst;
+    runtime = bun;
+    entry = "specs/dst_access.ts";
+    coverage = strict;
+    seeds = 50;
+    steps = 60;
+}

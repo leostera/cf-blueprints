@@ -1,0 +1,6 @@
+% Do not call .query(...) outside src/sql.ts in Worker src/.
+%
+% Every Analytics SQL execution must go through runReadOnlySql() in src/sql.ts so the read-only SELECT guard is never bypassed.
+ts:expr(_, _, "member", "query", File, Line),
+matchesRegex(File, "(^|/)src/"),
+!endsWith(File, "src/sql.ts")

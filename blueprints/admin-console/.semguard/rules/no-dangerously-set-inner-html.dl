@@ -1,0 +1,14 @@
+% Do not use dangerouslySetInnerHTML, innerHTML, outerHTML, or document.write in src/.
+%
+% Admin console views and client scripts must escape SSR strings and update DOM nodes via textContent to prevent XSS.
+ts:property(Obj, Key, _),
+matchesRegex(Key, "^dangerouslySetInnerHTML$"),
+ts:expr(Obj, _, _, _, File, Line),
+matchesRegex(File, "(^|/)src/");
+ts:expr(_, _, "member", Prop, File, Line),
+matchesRegex(File, "(^|/)src/"),
+matchesRegex(Prop, "^(innerHTML|outerHTML|dangerouslySetInnerHTML)$");
+ts:expr(Member, _, "member", "write", File, Line),
+matchesRegex(File, "(^|/)src/"),
+ts:operand(Member, 0, Receiver),
+ts:expr(Receiver, _, "name", "document", File, _)

@@ -1,0 +1,23 @@
+# semguard: rules over this blueprint's program graph. See https://semguard.leostera.dev.
+
+[files]
+exclude = [
+  "dist/**",
+  ".cloudflare/**",
+  ".wrangler/**",
+  "node_modules/**",
+]
+
+[rules]
+packs = ["typescript", "structure", "spock", "json", "toml"]
+dir = ".semguard/rules"
+warn = []
+deny = [
+  "no-workers-dev-enabled",
+  "no-spoofable-access-email-header",
+  "no-process-env-in-worker-src",
+  "no-dangerously-set-inner-html",
+  "no-direct-analytics-sql-query",
+  "spock-has-bug-model",
+]
+off = []

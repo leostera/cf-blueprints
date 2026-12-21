@@ -1,0 +1,81 @@
+{
+  "schemaVersion": 1,
+  "slug": "admin-console",
+  "name": "Admin Console",
+  "summary": "Fail-closed Cloudflare Access operations console with KeystoneDB audit log, read-only SQL explorer, waitlist RPC bridge, and unified /mcp",
+  "description": "Self-hosted Cloudflare Access-gated operations control plane backed by embedded KeystoneDB Durable Objects. Maintains an append-only operator audit log, saved read-only Analytics SQL queries, and a connected unit registry; serves a zero-CDN SSR operator dashboard (/), JSON API (/admin/api/*), unified Streamable HTTP /mcp endpoint, and typed AdminConsole Workers RPC entrypoint with optional composable WAITLIST and ANALYTICS_SQL bindings.",
+  "category": "ops",
+  "primitives": [
+    "workers",
+    "durable-objects-sqlite",
+    "service-bindings",
+    "cloudflare-access",
+    "analytics-engine"
+  ],
+  "workerName": "admin-console-worker",
+  "rpc": {
+    "bindingName": "ADMIN",
+    "entrypoint": "AdminConsole",
+    "serviceType": "Service<AdminConsole>"
+  },
+  "env": [
+    {
+      "name": "ACCESS_TEAM_DOMAIN",
+      "kind": "var",
+      "required": true,
+      "description": "Cloudflare Zero Trust team domain (<team>.cloudflareaccess.com). HTTP returns 404 when absent."
+    },
+    {
+      "name": "ACCESS_AUD",
+      "kind": "var",
+      "required": true,
+      "description": "64-character lowercase hex AUD tag of the Cloudflare Access application protecting the admin console."
+    },
+    {
+      "name": "ADMIN_ALLOWED_EMAILS",
+      "kind": "var",
+      "required": false,
+      "description": "Optional comma-separated allowlist of verified operator emails permitted to access the console and /mcp."
+    },
+    {
+      "name": "WAITLIST",
+      "kind": "binding",
+      "required": false,
+      "description": "Optional Workers RPC service binding to the waitlist blueprint (exportName: Waitlist) to unlock Waitlist panels and waitlist_* MCP tools."
+    },
+    {
+      "name": "ANALYTICS_SQL",
+      "kind": "binding",
+      "required": false,
+      "description": "Optional Workers Analytics SQL binding for executing strictly validated read-only SELECT queries."
+    }
+  ],
+  "console": {
+    "supported": true,
+    "accessRequired": true,
+    "description": "Mandatory fail-closed Cloudflare Access JWT verification (RS256 JWKS + optional ADMIN_ALLOWED_EMAILS allowlist + cross-site write protection) on /, /admin/api/*, and /mcp. Returns 404 when Access config is absent."
+  },
+  "integration": {
+    "file": "INTEGRATE.md",
+    "filesToCustomize": [
+      "cloudflare.config.ts",
+      "package.json"
+    ],
+    "steps": [
+      "Rename `WORKER_NAME` in `cloudflare.config.ts` (and `name` in `package.json`) to match your app's naming convention before first deploy.",
+      "Create a Cloudflare Access application on your custom admin domain (e.g. `admin.example.com`), then uncomment and configure `domains`, `ACCESS_TEAM_DOMAIN`, `ACCESS_AUD`, and (recommended) `ADMIN_ALLOWED_EMAILS` in `cloudflare.config.ts`.",
+      "Optionally bind your Waitlist Worker in `cloudflare.config.ts` (`WAITLIST: bindings.worker({ worker: \"<waitlist-worker-name>\", exportName: \"Waitlist\" })`) and/or `ANALYTICS_SQL: bindings.analyticsSql()` to enable live Waitlist controls and Read-Only SQL Explorer.",
+      "To record audit events or query overview state from other Workers, bind `ADMIN: bindings.worker({ worker: \"<admin-console-worker-name>\", exportName: \"AdminConsole\" })`.",
+      "Keep `workersDev: false` and `previewUrls: false` in `cloudflare.config.ts`, then run `bun run check` and `bun run deploy`."
+    ],
+    "verify": [
+      "bun install",
+      "bun run typecheck",
+      "bun run test",
+      "bun run specs:check",
+      "bun run specs:test",
+      "bun run semguard:check",
+      "bun run build"
+    ]
+  }
+}

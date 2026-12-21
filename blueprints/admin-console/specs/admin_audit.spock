@@ -1,0 +1,286 @@
+// Formal specification of Admin Console append-only audit log & saved-query invariants:
+// 1. Append-only monotonicity: the audit log entry count NEVER decreases and existing
+//    audit entries are NEVER mutated or deleted.
+// 2. Mutation-audit coupling: every successful admin mutation (saving/updating a query,
+//    deleting an existing query, registering/unregistering a unit, or running an audited
+//    waitlist action) strictly appends exactly one new audit entry.
+// 3. Read-only saved query invariant: attempting to save a write/DDL SQL query is
+//    rejected and never persists an unsafe query.
+// 4. Saved-query count consistency: stored saved query count always equals active queries.
+
+const AUDIT_EVERY_MUTATION: Bool;
+const AUDIT_APPEND_ONLY: Bool;
+const ENFORCE_READONLY_SQL: Bool;
+
+type AuditCount = 0..=64;
+type SavedCount = 0..=2;
+
+struct State {
+    query_a: Bool,
+    query_b: Bool,
+    unit_waitlist: Bool,
+    saved_count: SavedCount,
+    audit_count: AuditCount,
+    // Safety flags checked across all reachable transitions.
+    mutation_unlogged: Bool,
+    audit_shrunk_or_mutated: Bool,
+    unsafe_sql_saved: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            query_a: false,
+            query_b: false,
+            unit_waitlist: false,
+            saved_count: 0,
+            audit_count: 0,
+            mutation_unlogged: false,
+            audit_shrunk_or_mutated: false,
+            unsafe_sql_saved: false,
+        }
+    }
+
+    action save_query_a(self) -> State {
+        require self.audit_count < 64;
+        let next_saved = if !self.query_a && self.saved_count < 2 {
+            self.saved_count + 1
+        } else {
+            self.saved_count
+        };
+        if AUDIT_EVERY_MUTATION {
+            Self {
+                ..self,
+                query_a: true,
+                saved_count: next_saved,
+                audit_count: self.audit_count + 1,
+            }
+        } else {
+            Self {
+                ..self,
+                query_a: true,
+                saved_count: next_saved,
+                mutation_unlogged: true,
+            }
+        }
+    }
+
+    action save_query_b(self) -> State {
+        require self.audit_count < 64;
+        let next_saved = if !self.query_b && self.saved_count < 2 {
+            self.saved_count + 1
+        } else {
+            self.saved_count
+        };
+        if AUDIT_EVERY_MUTATION {
+            Self {
+                ..self,
+                query_b: true,
+                saved_count: next_saved,
+                audit_count: self.audit_count + 1,
+            }
+        } else {
+            Self {
+                ..self,
+                query_b: true,
+                saved_count: next_saved,
+                mutation_unlogged: true,
+            }
+        }
+    }
+
+    action delete_query_a(self) -> State {
+        require self.audit_count < 64;
+        if !self.query_a {
+            // Deleting an absent query is a no-op (no mutation occurred).
+            self
+        } else {
+            let next_saved = if self.saved_count > 0 { self.saved_count - 1 } else { 0 };
+            if AUDIT_EVERY_MUTATION {
+                Self {
+                    ..self,
+                    query_a: false,
+                    saved_count: next_saved,
+                    audit_count: self.audit_count + 1,
+                }
+            } else {
+                Self {
+                    ..self,
+                    query_a: false,
+                    saved_count: next_saved,
+                    mutation_unlogged: true,
+                }
+            }
+        }
+    }
+
+    action attempt_save_write_sql(self) -> State {
+        require self.audit_count < 64;
+        if ENFORCE_READONLY_SQL {
+            // Rejected by parseReadOnlySql before any persistence.
+            self
+        } else {
+            let next_saved = if !self.query_b && self.saved_count < 2 {
+                self.saved_count + 1
+            } else {
+                self.saved_count
+            };
+            Self {
+                ..self,
+                query_b: true,
+                saved_count: next_saved,
+                audit_count: self.audit_count + 1,
+                unsafe_sql_saved: true,
+            }
+        }
+    }
+
+    action register_unit(self) -> State {
+        require self.audit_count < 64;
+        if AUDIT_EVERY_MUTATION {
+            Self {
+                ..self,
+                unit_waitlist: true,
+                audit_count: self.audit_count + 1,
+            }
+        } else {
+            Self {
+                ..self,
+                unit_waitlist: true,
+                mutation_unlogged: true,
+            }
+        }
+    }
+
+    action unregister_unit(self) -> State {
+        require self.audit_count < 64;
+        if !self.unit_waitlist {
+            self
+        } else if AUDIT_EVERY_MUTATION {
+            Self {
+                ..self,
+                unit_waitlist: false,
+                audit_count: self.audit_count + 1,
+            }
+        } else {
+            Self {
+                ..self,
+                unit_waitlist: false,
+                mutation_unlogged: true,
+            }
+        }
+    }
+
+    action record_waitlist_mutation(self) -> State {
+        require self.audit_count < 64;
+        Self {
+            ..self,
+            audit_count: self.audit_count + 1,
+        }
+    }
+
+    action attempt_audit_tamper(self) -> State {
+        require self.audit_count > 0;
+        if AUDIT_APPEND_ONLY {
+            // Append-only audit log rejects overwrite/deletion attempts.
+            self
+        } else {
+            Self {
+                ..self,
+                audit_count: self.audit_count - 1,
+                audit_shrunk_or_mutated: true,
+            }
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.save_query_a(),
+            self.save_query_b(),
+            self.delete_query_a(),
+            self.attempt_save_write_sql(),
+            self.register_unit(),
+            self.unregister_unit(),
+            self.record_waitlist_mutation(),
+            self.attempt_audit_tamper(),
+        }
+    }
+
+    fn every_mutation_is_audited(self) -> Bool {
+        !self.mutation_unlogged
+    }
+
+    fn audit_is_append_only(self) -> Bool {
+        !self.audit_shrunk_or_mutated
+    }
+
+    fn saved_queries_are_readonly(self) -> Bool {
+        !self.unsafe_sql_saved
+    }
+
+    fn saved_count_matches_state(self) -> Bool {
+        let expected =
+            (if self.query_a { 1 } else { 0 }) + (if self.query_b { 1 } else { 0 });
+        self.saved_count == expected
+    }
+}
+
+model fixed {
+    const AUDIT_EVERY_MUTATION = true;
+    const AUDIT_APPEND_ONLY = true;
+    const ENFORCE_READONLY_SQL = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::every_mutation_is_audited,
+        State::audit_is_append_only,
+        State::saved_queries_are_readonly,
+        State::saved_count_matches_state,
+    ];
+    inductive = [
+        State::every_mutation_is_audited,
+        State::audit_is_append_only,
+        State::saved_queries_are_readonly,
+        State::saved_count_matches_state,
+    ];
+    deadlock = false;
+}
+
+model bug_mutation_skips_audit {
+    ..fixed;
+    const AUDIT_EVERY_MUTATION = false;
+    expect = invariant(State::every_mutation_is_audited);
+}
+
+model bug_audit_allows_delete {
+    ..fixed;
+    const AUDIT_APPEND_ONLY = false;
+    expect = invariant(State::audit_is_append_only);
+}
+
+model bug_saves_write_sql {
+    ..fixed;
+    const ENFORCE_READONLY_SQL = false;
+    expect = invariant(State::saved_queries_are_readonly);
+}
+
+test drive_audit {
+    model = fixed;
+    mode = drive;
+    runtime = bun;
+    entry = "specs/drive_audit.ts";
+    strategy = random;
+    coverage = strict;
+    seeds = 30;
+    steps = 50;
+}
+
+test dst_audit {
+    model = fixed;
+    mode = dst;
+    runtime = bun;
+    entry = "specs/dst_audit.ts";
+    coverage = strict;
+    seeds = 50;
+    steps = 60;
+}

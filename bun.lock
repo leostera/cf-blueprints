@@ -10,6 +10,24 @@
         "typescript": "^5.9.3",
       },
     },
+    "blueprints/admin-console": {
+      "name": "admin-console-worker",
+      "version": "0.1.0",
+      "dependencies": {
+        "jose": "^6.3.1",
+        "keystonedb": "^0.5.0",
+      },
+      "devDependencies": {
+        "@cloudflare/vite-plugin": "^2.2.1",
+        "@cloudflare/vitest-plugin": "^1.13.1",
+        "@cloudflare/workers-types": "^5.20261217.1",
+        "@types/node": "^25.6.0",
+        "cf": "^1.2.0",
+        "typescript": "^5.9.3",
+        "vite": "^8.4.5",
+        "vitest": "^5.1.2",
+      },
+    },
     "blueprints/waitlist": {
       "name": "waitlist-worker",
       "version": "0.1.0",
@@ -267,6 +285,8 @@
     "@vitest/mocker": ["@vitest/mocker@5.1.2", "", { "dependencies": { "@jridgewell/trace-mapping": "0.3.31", "@vitest/spy": "5.1.2", "estree-walker": "^3.0.3", "magic-string": "^1.4.5" }, "peerDependencies": { "msw": "^2.4.9 || ^3.0.0", "vite": "^6.0.0 || ^7.0.0 || ^8.0.0" }, "optionalPeers": ["msw", "vite"] }, "sha512-UGc97wUIy0Ji2+9GxzHEJiOhiwkaukgE7VYcUNnjpX3sWnwQ8XogmNXX4WyOukxYgKb8Nh2XFa7KId0ZjpmVhQ=="],
 
     "@vitest/spy": ["@vitest/spy@5.1.2", "", {}, "sha512-PQl0/3+p9GaY71+MHywN6oyHfLhVDD5kcbm7oNRldA2F0ExMU3S8RQdnpteJ9gFAdK5P6KCgE6LqCpUgy57KzA=="],
+
+    "admin-console-worker": ["admin-console-worker@workspace:blueprints/admin-console"],
 
     "assertion-error": ["assertion-error@2.0.1", "", {}, "sha512-Izi8RQcffqCeNVgFigKli1ssklIbpHnCYc6AknXGYoB6grJqyeby7jv12JUQgmTAnIDnbck1uxksT4dzN3PWBA=="],
 
